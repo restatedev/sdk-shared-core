@@ -1045,6 +1045,7 @@ impl FakeRuntime {
                 let a = decode!(GetStateActionMessage);
                 self.check_common(a.parent_span_id)
                     .and_then(|_| self.check_ids(&[(a.result_id, true)]))
+                    .and_then(|_| check_key(&a.key))
                     .and_then(|_| self.check_scope(a.scope, false))
                     .map(|scope| {
                         let key = String::from_utf8_lossy(&a.key).into_owned();
@@ -1088,6 +1089,17 @@ impl FakeRuntime {
                     .and_then(|_| self.check_ids(&[(a.result_id, true)]))
                     .map(|_| self.read_signal(a, &mut results))
             }
+            // A span has no result, and changes nothing but the record of the attempt.
+            MessageType::SpanStartAction => {
+                let a = decode!(SpanStartActionMessage);
+                self.check_span_start(&a).map(|_| {
+                    self.attempt.as_mut().unwrap().spans.insert(a.span_id);
+                })
+            }
+            MessageType::SpanEndAction => {
+                let a = decode!(SpanEndActionMessage);
+                self.check_span_end(&a)
+            }
             MessageType::AtomicGroupAction => {
                 let group = decode!(AtomicGroupActionMessage);
                 self.check_group(&group).map(|_| {
@@ -1116,10 +1128,6 @@ impl FakeRuntime {
                     MessageType::SendSignalAction => {
                         Grouped::SendSignal(decode!(SendSignalActionMessage))
                     }
-                    MessageType::SpanStartAction => {
-                        Grouped::SpanStart(decode!(SpanStartActionMessage))
-                    }
-                    MessageType::SpanEndAction => Grouped::SpanEnd(decode!(SpanEndActionMessage)),
                     ty => unreachable!("{ty:?} is checked at receive"),
                 };
                 self.check_groupables(std::slice::from_ref(&groupable), &[])
@@ -1129,7 +1137,18 @@ impl FakeRuntime {
         if let Err(what) = outcome {
             return self.violation(what);
         }
-        self.attempt.as_mut().unwrap().actions_applied += 1;
+        // Reads, a flush and spans change nothing durable: they do not count (spec 10.5).
+        if !matches!(
+            ty,
+            MessageType::GetStateAction
+                | MessageType::GetStateKeysAction
+                | MessageType::ReadSignalAction
+                | MessageType::FlushAction
+                | MessageType::SpanStartAction
+                | MessageType::SpanEndAction
+        ) {
+            self.attempt.as_mut().unwrap().actions_applied += 1;
+        }
         for (result_id, result) in results {
             self.result(result_id, result);
         }
@@ -1207,20 +1226,33 @@ impl FakeRuntime {
     }
 
     fn check_common(&self, parent_span_id: u32) -> Result<(), String> {
-        self.check_parent(parent_span_id, &HashSet::new())
-    }
-
-    fn check_parent(&self, parent_span_id: u32, extra: &HashSet<u32>) -> Result<(), String> {
         let spans = &self.attempt.as_ref().unwrap().spans;
-        if parent_span_id != 0
-            && !spans.contains(&parent_span_id)
-            && !extra.contains(&parent_span_id)
-        {
+        if parent_span_id != 0 && !spans.contains(&parent_span_id) {
             return Err(format!(
                 "parent_span_id {parent_span_id} names no span this attempt started"
             ));
         }
         Ok(())
+    }
+
+    fn check_span_start(&self, a: &SpanStartActionMessage) -> Result<(), String> {
+        if a.span_id == 0 {
+            return Err("span id 0".to_owned());
+        }
+        if self.attempt.as_ref().unwrap().spans.contains(&a.span_id) {
+            return Err(format!("span {} started twice", a.span_id));
+        }
+        self.check_common(a.parent_span_id)
+    }
+
+    fn check_span_end(&self, a: &SpanEndActionMessage) -> Result<(), String> {
+        if a.span_id == 0 || !self.attempt.as_ref().unwrap().spans.contains(&a.span_id) {
+            return Err(format!(
+                "the end of span {}, which this attempt did not start",
+                a.span_id
+            ));
+        }
+        self.check_common(a.parent_span_id)
     }
 
     fn check_scope(&self, scope: i32, write: bool) -> Result<messages::StateScope, String> {
@@ -1280,15 +1312,16 @@ impl FakeRuntime {
         then_ids: &[(u32, bool)],
     ) -> Result<(), String> {
         let mut ids = vec![];
-        let mut new_spans = HashSet::new();
         for action in actions {
             let parent = match action {
                 Grouped::SetState(a) => {
+                    check_key(&a.key)?;
                     self.check_scope(a.scope, true)?;
                     ids.push((a.result_id, false));
                     a.parent_span_id
                 }
                 Grouped::ClearState(a) => {
+                    check_key(&a.key)?;
                     self.check_scope(a.scope, true)?;
                     ids.push((a.result_id, false));
                     a.parent_span_id
@@ -1320,34 +1353,8 @@ impl FakeRuntime {
                     ids.push((a.result_id, false));
                     a.parent_span_id
                 }
-                Grouped::SpanStart(a) => {
-                    if a.span_id == 0 {
-                        return Err("span id 0".to_owned());
-                    }
-                    let spans = &self.attempt.as_ref().unwrap().spans;
-                    if spans.contains(&a.span_id) || new_spans.contains(&a.span_id) {
-                        return Err(format!("span {} started twice", a.span_id));
-                    }
-                    self.check_parent(a.parent_span_id, &new_spans)?;
-                    new_spans.insert(a.span_id);
-                    ids.push((a.result_id, false));
-                    0
-                }
-                Grouped::SpanEnd(a) => {
-                    let spans = &self.attempt.as_ref().unwrap().spans;
-                    if a.span_id == 0
-                        || !(spans.contains(&a.span_id) || new_spans.contains(&a.span_id))
-                    {
-                        return Err(format!(
-                            "the end of span {}, which this attempt did not start",
-                            a.span_id
-                        ));
-                    }
-                    ids.push((a.result_id, false));
-                    a.parent_span_id
-                }
             };
-            self.check_parent(parent, &new_spans)?;
+            self.check_common(parent)?;
         }
         ids.extend_from_slice(then_ids);
         self.check_ids(&ids)
@@ -1418,11 +1425,6 @@ impl FakeRuntime {
                     });
                 }
             }
-            Grouped::SpanStart(a) => {
-                self.attempt.as_mut().unwrap().spans.insert(a.span_id);
-                results.push((a.result_id, void()));
-            }
-            Grouped::SpanEnd(a) => results.push((a.result_id, void())),
         }
     }
 
@@ -1589,6 +1591,13 @@ pub fn invocation_id(n: u64) -> String {
         0xfa4e_0000_u64.wrapping_add(n),
         0xfa4e_0000_0000_0000_0000_0000_u128 + n as u128,
     )
+}
+
+/// A state key is bytes on the wire, and valid UTF-8.
+fn check_key(key: &[u8]) -> Result<(), String> {
+    std::str::from_utf8(key)
+        .map(|_| ())
+        .map_err(|_| "a state key that is not valid UTF-8".to_owned())
 }
 
 /// As the runtime parses an invocation id: a malformed one is a violation (spec 12).

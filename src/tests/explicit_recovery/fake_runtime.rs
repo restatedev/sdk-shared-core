@@ -530,9 +530,29 @@ fn idle_restarts_are_bounded() {
         AttemptOutcome::Failed { .. }
     ));
 
-    // An attempt with an action applied ends the streak
+    // A flush or a span is no applied action: the attempt is idle still
     let mut vm = start(&mut runtime);
     vm.cmd_flush(Default::default()).unwrap();
+    let span = vm.span_start("turn".to_owned(), None).unwrap();
+    vm.span_end(span, None).unwrap();
+    run(&mut runtime, &mut vm);
+    runtime.shut_down(ShutdownReason::Inactivity).unwrap();
+    close(&mut runtime, &mut vm);
+    assert!(matches!(
+        runtime.outcomes().last().unwrap(),
+        AttemptOutcome::Failed { .. }
+    ));
+
+    // An attempt with an action applied ends the streak
+    let mut vm = start(&mut runtime);
+    vm.cmd_state_set(
+        StateScope::Invocation,
+        "step".to_owned(),
+        Bytes::from_static(b"1"),
+        Default::default(),
+        false,
+    )
+    .unwrap();
     run(&mut runtime, &mut vm);
     runtime.shut_down(ShutdownReason::Inactivity).unwrap();
     close(&mut runtime, &mut vm);
@@ -823,6 +843,15 @@ fn the_fake_finds_what_an_sdk_must_not_send() {
                 ),
             }],
             result_id: 4,
+            ..Default::default()
+        }),
+        spec(),
+    );
+    // A state key that is not valid UTF-8
+    assert_violation(
+        encode(&messages::SetStateActionMessage {
+            scope: messages::StateScope::Invocation as i32,
+            key: Bytes::from_static(&[0xff, 0xfe]),
             ..Default::default()
         }),
         spec(),

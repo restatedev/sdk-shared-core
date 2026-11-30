@@ -87,7 +87,7 @@ impl TransitionAndReturn<Context, CmdStateGet> for State {
                     name,
                     parent_span_id,
                     record,
-                } = record_fields(options, &attempt.spans, None)?;
+                } = record_fields(options, &attempt.spans)?;
                 let result_id = context.ids.next_result_id()?;
                 let handle = attempt
                     .async_results
@@ -131,7 +131,7 @@ impl TransitionAndReturn<Context, CmdStateGetKeys> for State {
                     name,
                     parent_span_id,
                     record,
-                } = record_fields(options, &attempt.spans, None)?;
+                } = record_fields(options, &attempt.spans)?;
                 let result_id = context.ids.next_result_id()?;
                 let handle = attempt
                     .async_results
@@ -333,7 +333,7 @@ impl TransitionAndReturn<Context, CmdAttachInvocation> for State {
             name,
             parent_span_id,
             record,
-        } = record_fields(options, &attempt.spans, None)?;
+        } = record_fields(options, &attempt.spans)?;
         let result_id = context.ids.next_result_id()?;
         let handle = attempt
             .async_results
@@ -422,7 +422,7 @@ impl TransitionAndReturn<Context, CmdSignalRead> for State {
             name,
             parent_span_id,
             record,
-        } = record_fields(options, &attempt.spans, None)?;
+        } = record_fields(options, &attempt.spans)?;
         let result_id = context.ids.next_result_id()?;
         let handle = attempt
             .async_results
@@ -502,7 +502,7 @@ impl TransitionAndReturn<Context, CmdFlush> for State {
             name,
             parent_span_id,
             record,
-        } = record_fields(options, &attempt.spans, None)?;
+        } = record_fields(options, &attempt.spans)?;
         let result_id = context.ids.next_result_id()?;
         let handle = attempt.async_results.create_handle(result_id, Expect::Void);
         context.output.send(&FlushActionMessage {
@@ -534,13 +534,14 @@ impl TransitionAndReturn<Context, SpanStart> for State {
             ..Default::default()
         })?;
         let span_id = writing.ids.next_span_id();
-        writing.span_op(SpanOp::Start(span_id));
-        writing.send(SpanStartActionMessage {
-            span_id: span_id.get(),
-            name,
-            parent_span_id,
-            ..Default::default()
-        });
+        writing.send_span(
+            SpanOp::Start(span_id),
+            SpanStartActionMessage {
+                span_id: span_id.get(),
+                name,
+                parent_span_id,
+            },
+        );
         Ok((self, SpanId::from(span_id)))
     }
 }
@@ -559,20 +560,22 @@ impl TransitionAndReturn<Context, SpanEnd> for State {
         if !writing.span_is_open(span.0) {
             return Err(unknown_span(span));
         }
-        writing.span_op(SpanOp::End(span.0));
-        writing.send(SpanEndActionMessage {
-            span_id: span.0.get(),
-            result: Some(match result {
-                None => span_end_action_message::Result::Void(Default::default()),
-                Some(NonEmptyValue::Success(value)) => {
-                    span_end_action_message::Result::Value(value.into())
-                }
-                Some(NonEmptyValue::Failure(failure)) => {
-                    span_end_action_message::Result::Failure(failure.into())
-                }
-            }),
-            ..Default::default()
-        });
+        writing.send_span(
+            SpanOp::End(span.0),
+            SpanEndActionMessage {
+                span_id: span.0.get(),
+                result: Some(match result {
+                    None => span_end_action_message::Result::Void(Default::default()),
+                    Some(NonEmptyValue::Success(value)) => {
+                        span_end_action_message::Result::Value(value.into())
+                    }
+                    Some(NonEmptyValue::Failure(failure)) => {
+                        span_end_action_message::Result::Failure(failure.into())
+                    }
+                }),
+                ..Default::default()
+            },
+        );
         Ok((self, ()))
     }
 }

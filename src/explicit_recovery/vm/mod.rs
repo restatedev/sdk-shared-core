@@ -29,7 +29,7 @@ use async_results_state::AsyncResultsState;
 use bytes::{Buf, Bytes};
 use context::{Context, Output};
 use local_state::{LocalState, StateOp};
-use span_state::{SpanOp, SpanState};
+use span_state::SpanState;
 use std::borrow::Cow;
 use std::fmt;
 use std::time::Duration;
@@ -52,7 +52,6 @@ pub(crate) struct Attempt {
 pub(crate) struct OpenGroup {
     actions: Vec<atomic_group_action_message::Action>,
     state_ops: Vec<StateOp>,
-    span_ops: Vec<SpanOp>,
     /// The handles the actions in the group returned.
     handles: Vec<NotificationHandle>,
 }

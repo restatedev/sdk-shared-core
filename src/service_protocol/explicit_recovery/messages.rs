@@ -81,8 +81,6 @@ impl_groupable!(
     Call => CallActionMessage,
     CancelInvocation => CancelInvocationActionMessage,
     SendSignal => SendSignalActionMessage,
-    SpanStart => SpanStartActionMessage,
-    SpanEnd => SpanEndActionMessage,
 );
 
 /// The message with its header: its type, 16 reserved bits (zero), its length.

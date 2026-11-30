@@ -1212,7 +1212,7 @@ fn invalid_input_once_the_attempt_is_over_says_why_it_is_over() {
 }
 
 #[test]
-fn a_span_started_in_a_group_can_parent_what_follows_in_it() {
+fn a_span_is_sent_outside_the_open_group_and_can_parent_what_is_in_it() {
     let mut vm = running(start_message(1));
     vm.atomic_group_start().unwrap();
     let span = vm.span_start("commit".to_owned(), None).unwrap();
@@ -1227,10 +1227,24 @@ fn a_span_started_in_a_group_can_parent_what_follows_in_it() {
     vm.span_end(span, None).unwrap();
     vm.atomic_group_end(Default::default(), false).unwrap();
 
+    // The span leaves at once, before the group: a group cannot hold it
     let mut output = Output::of(&mut vm);
+    assert_eq!(output.next::<SpanStartActionMessage>().span_id, 1);
+    assert_eq!(output.next::<SpanEndActionMessage>().span_id, 1);
     let group = output.next::<AtomicGroupActionMessage>();
     assert_eq!(group.result_id, 0);
-    assert_eq!(group.actions.len(), 3);
+    assert_eq!(group.actions.len(), 1);
+    assert!(output.is_over());
+
+    // A span made in a group that is dropped stays
+    let mut vm = running(start_message(1));
+    vm.atomic_group_start().unwrap();
+    let span = vm.span_start("commit".to_owned(), None).unwrap();
+    vm.atomic_group_abort().unwrap();
+    vm.span_end(span, None).unwrap();
+    let mut output = Output::of(&mut vm);
+    assert_eq!(output.next::<SpanStartActionMessage>().span_id, 1);
+    assert_eq!(output.next::<SpanEndActionMessage>().span_id, 1);
     assert!(output.is_over());
 }
 

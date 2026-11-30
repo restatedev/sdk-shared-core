@@ -52,7 +52,7 @@ pub(crate) fn invalid_input(why: String) -> Error {
 pub(crate) fn not_allowed_in_atomic_group(event: String) -> Error {
     Error::new(
         codes::INTERNAL,
-        format!("'{event}' cannot be made while an atomic group is open: a group holds state changes, calls, cancels, signals sent and spans, and is closed before anything else is done"),
+        format!("'{event}' cannot be made while an atomic group is open: a group holds state changes, calls, cancels and signals sent, and is closed before anything else is done"),
     )
 }
 

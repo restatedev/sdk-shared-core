@@ -63,8 +63,9 @@
 //! # Atomic groups
 //!
 //! [`ExplicitRecoveryVM::atomic_group_start`] opens a group: state changes, calls, sends,
-//! cancels, signal sends and spans made until [`ExplicitRecoveryVM::atomic_group_end`] are kept,
-//! and leave as one `AtomicGroupActionMessage`. A read, an attach, a signal read, a flush, a
+//! cancels and signal sends made until [`ExplicitRecoveryVM::atomic_group_end`] are kept, and
+//! leave as one `AtomicGroupActionMessage`. A span is never part of a group: one started or
+//! ended meanwhile is sent at once, before the group, and stays if the group is dropped. A read, an attach, a signal read, a flush, a
 //! group or the end fail the attempt meanwhile. The group is one synchronous section: never await
 //! between its start and its end, and call [`ExplicitRecoveryVM::atomic_group_abort`] on every
 //! error path.
@@ -371,6 +372,8 @@ pub trait ExplicitRecoveryVM: Sized {
     fn atomic_group_abort(&mut self) -> VMResult<Vec<NotificationHandle>>;
 
     // --- Spans
+    //
+    // A span has no result: the runtime sends nothing back for it. It is always recorded.
 
     fn span_start(&mut self, name: String, parent: Option<SpanId>) -> VMResult<SpanId>;
 

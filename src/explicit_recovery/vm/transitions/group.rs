@@ -9,7 +9,7 @@ use crate::explicit_recovery::vm::transitions::{Transition, TransitionAndReturn}
 use crate::explicit_recovery::vm::{OpenGroup, State};
 use crate::explicit_recovery::{ActionOptions, RecordLevel, SpanId, StateScope};
 use crate::service_protocol::explicit_recovery::messages::{
-    self, AtomicGroupActionMessage, FlushActionMessage, GroupableAction,
+    self, AtomicGroupActionMessage, FlushActionMessage, GroupableAction, RestateMessage,
 };
 use crate::{Error, NotificationHandle};
 use std::num::NonZero;
@@ -41,24 +41,12 @@ impl From<StateScope> for messages::StateScope {
     }
 }
 
-/// Whether the attempt started the span `id`: also in the open group, if there is one.
-fn span_is_started(spans: &SpanState, group: Option<&OpenGroup>, id: NonZero<u32>) -> bool {
-    spans.is_started(id)
-        || group.is_some_and(|group| {
-            group
-                .span_ops
-                .iter()
-                .any(|op| matches!(op, SpanOp::Start(started) if *started == id))
-        })
-}
-
 pub(super) fn record_fields(
     options: ActionOptions,
     spans: &SpanState,
-    group: Option<&OpenGroup>,
 ) -> Result<RecordFields, Error> {
     if let Some(parent) = options.parent_span {
-        if !span_is_started(spans, group, parent.0) {
+        if !spans.is_started(parent.0) {
             return Err(unknown_span(parent));
         }
     }
@@ -123,19 +111,11 @@ impl State {
 
 impl Writing<'_> {
     pub(super) fn record_fields(&self, options: ActionOptions) -> Result<RecordFields, Error> {
-        record_fields(options, self.spans, self.group.as_deref())
+        record_fields(options, self.spans)
     }
 
     pub(super) fn span_is_open(&self, id: NonZero<u32>) -> bool {
-        let mut open = self.spans.is_open(id);
-        for op in self.group.iter().flat_map(|group| group.span_ops.iter()) {
-            match op {
-                SpanOp::Start(started) if *started == id => open = true,
-                SpanOp::End(ended) if *ended == id => open = false,
-                _ => {}
-            }
-        }
-        open
+        self.spans.is_open(id)
     }
 
     /// A result id and its handle, for a result the action always has.
@@ -177,11 +157,11 @@ impl Writing<'_> {
         }
     }
 
-    pub(super) fn span_op(&mut self, op: SpanOp) {
-        match &mut self.group {
-            Some(group) => group.span_ops.push(op),
-            None => self.spans.apply(op),
-        }
+    /// A span is never part of a group: it is sent now, also while a group is open, and so
+    /// before the group. It stays when the group is dropped.
+    pub(super) fn send_span<M: RestateMessage>(&mut self, op: SpanOp, msg: M) {
+        self.spans.apply(op);
+        self.output.send(&msg);
     }
 }
 
@@ -216,7 +196,7 @@ impl TransitionAndReturn<Context, AtomicGroupEnd> for State {
             name,
             parent_span_id,
             record,
-        } = record_fields(options, &attempt.spans, None)?;
+        } = record_fields(options, &attempt.spans)?;
         // The group's id comes after those of the actions in it.
         let (result_id, handle) = if want_result {
             let result_id = context.ids.next_result_id()?;
@@ -243,9 +223,6 @@ impl TransitionAndReturn<Context, AtomicGroupEnd> for State {
                 attempt
                     .local_state
                     .apply(op, context.options.keep_written_values_up_to);
-            }
-            for op in group.span_ops {
-                attempt.spans.apply(op);
             }
             context.output.send(&AtomicGroupActionMessage {
                 actions: group.actions,

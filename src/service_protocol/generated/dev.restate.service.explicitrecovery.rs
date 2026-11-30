@@ -156,7 +156,8 @@ pub struct HeartbeatMessage {}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ActionTemplate {
     /// The id of the action's result. Each action says whether it is optional,
-    /// the semantics of the result, and its allowed variants.
+    /// the semantics of the result, and its allowed variants. SpanStart and
+    /// SpanEnd do not have it.
     #[prost(uint32, tag = "11")]
     pub result_id: u32,
     /// Name to show for the action.
@@ -166,7 +167,8 @@ pub struct ActionTemplate {
     /// inside the attempt.
     #[prost(uint32, tag = "13")]
     pub parent_span_id: u32,
-    /// How much of the action the runtime records.
+    /// How much of the action the runtime records. SpanStart and SpanEnd do not
+    /// have it: a span exists only to be recorded.
     #[prost(enumeration = "RecordLevel", tag = "14")]
     pub record: i32,
 }
@@ -501,7 +503,7 @@ pub mod atomic_group_action_message {
     #[allow(dead_code)]
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct Action {
-        #[prost(oneof = "action::Action", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
+        #[prost(oneof = "action::Action", tags = "1, 2, 3, 4, 5, 6")]
         pub action: ::core::option::Option<action::Action>,
     }
     /// Nested message and enum types in `Action`.
@@ -522,10 +524,6 @@ pub mod atomic_group_action_message {
             CancelInvocation(super::super::CancelInvocationActionMessage),
             #[prost(message, tag = "6")]
             SendSignal(super::super::SendSignalActionMessage),
-            #[prost(message, tag = "7")]
-            SpanStart(super::super::SpanStartActionMessage),
-            #[prost(message, tag = "8")]
-            SpanEnd(super::super::SpanEndActionMessage),
         }
     }
 }
@@ -537,18 +535,10 @@ pub struct SpanStartActionMessage {
     /// Always present, and not used by another span of this attempt.
     #[prost(uint32, tag = "1")]
     pub span_id: u32,
-    /// Optional: yes.
-    /// Semantics: sent once the action is applied.
-    /// Allowed result variants: void.
-    #[prost(uint32, tag = "11")]
-    pub result_id: u32,
-    /// See ActionTemplate.
     #[prost(string, tag = "12")]
     pub name: ::prost::alloc::string::String,
     #[prost(uint32, tag = "13")]
     pub parent_span_id: u32,
-    #[prost(enumeration = "RecordLevel", tag = "14")]
-    pub record: i32,
 }
 /// Type: 0x0451
 /// Ends a span this attempt started.
@@ -557,18 +547,10 @@ pub struct SpanStartActionMessage {
 pub struct SpanEndActionMessage {
     #[prost(uint32, tag = "1")]
     pub span_id: u32,
-    /// Optional: yes.
-    /// Semantics: sent once the action is applied.
-    /// Allowed result variants: void.
-    #[prost(uint32, tag = "11")]
-    pub result_id: u32,
-    /// See ActionTemplate.
     #[prost(string, tag = "12")]
     pub name: ::prost::alloc::string::String,
     #[prost(uint32, tag = "13")]
     pub parent_span_id: u32,
-    #[prost(enumeration = "RecordLevel", tag = "14")]
-    pub record: i32,
     #[prost(oneof = "span_end_action_message::Result", tags = "2, 3, 4")]
     pub result: ::core::option::Option<span_end_action_message::Result>,
 }
