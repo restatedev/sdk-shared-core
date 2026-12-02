@@ -13,17 +13,17 @@ pub trait RestateEncodableMessage {
     fn encode(&self, service_protocol_version: Version) -> Bytes;
 }
 
-pub trait NamedCommandMessage {
+pub(crate) trait NamedCommandMessage {
     fn name(&self) -> String;
 }
 
-pub trait CommandMessageHeaderEq {
+pub(crate) trait CommandMessageHeaderEq {
     /// Compare command message headers for equality.
     /// - `ignore_payload_equality`: if true, skip payload equality checks
     fn header_eq(&self, other: &Self, ignore_payload_equality: bool) -> bool;
 }
 
-pub trait CommandMessageHeaderDiff {
+pub(crate) trait CommandMessageHeaderDiff {
     fn write_diff(&self, expected: &Self, f: crate::fmt::DiffFormatter<'_, '_>) -> fmt::Result;
 }
 

@@ -69,9 +69,73 @@ impl RawMessage {
         self.0.message_type()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "_protocol"))]
     pub fn header(&self) -> MessageHeader {
         self.0
+    }
+
+    /// Decodes the message body according to its type and pretty prints it with `{:#?}`.
+    /// Meant for debugging tools, e.g. the Wireshark dissector.
+    #[cfg(any(test, feature = "_protocol"))]
+    pub fn proto_debug(&self) -> String {
+        macro_rules! debug_by_type {
+            ($($ty:ident),* $(,)?) => {
+                pastey::paste! {
+                    match self.0.message_type() {
+                        $(MessageType::$ty => match messages::[<$ty Message>]::decode(self.1.clone()) {
+                            Ok(m) => format!("{m:#?}"),
+                            Err(e) => format!("<failed to decode {:?}: {e}>", MessageType::$ty),
+                        },)*
+                        MessageType::CustomEntry(_) => format!("{:02x?}", self.1.as_ref()),
+                    }
+                }
+            };
+        }
+
+        debug_by_type!(
+            Start,
+            Suspension,
+            Error,
+            End,
+            CommandAck,
+            ProposeRunCompletion,
+            AwaitingOn,
+            ProposeRunCompletionAck,
+            GetStateEphemeralCommand,
+            GetStateEphemeralNotification,
+            InputCommand,
+            OutputCommand,
+            GetLazyStateCommand,
+            GetLazyStateCompletionNotification,
+            SetStateCommand,
+            ClearStateCommand,
+            ClearAllStateCommand,
+            GetLazyStateKeysCommand,
+            GetLazyStateKeysCompletionNotification,
+            GetEagerStateCommand,
+            GetEagerStateKeysCommand,
+            GetPromiseCommand,
+            GetPromiseCompletionNotification,
+            PeekPromiseCommand,
+            PeekPromiseCompletionNotification,
+            CompletePromiseCommand,
+            CompletePromiseCompletionNotification,
+            SleepCommand,
+            SleepCompletionNotification,
+            CallCommand,
+            CallInvocationIdCompletionNotification,
+            CallCompletionNotification,
+            OneWayCallCommand,
+            SendSignalCommand,
+            RunCommand,
+            RunCompletionNotification,
+            AttachInvocationCommand,
+            AttachInvocationCompletionNotification,
+            GetInvocationOutputCommand,
+            GetInvocationOutputCompletionNotification,
+            CompleteAwakeableCommand,
+            SignalNotification,
+        )
     }
 
     pub fn decode_to<M: RestateMessage>(self, command_index: i64) -> Result<M, DecodingError> {
@@ -255,6 +319,30 @@ mod tests {
         );
 
         assert!(decoder.consume_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn proto_debug() {
+        let encoder = Encoder::new(Version::maximum_supported_version());
+        let mut decoder = Decoder::new(Version::maximum_supported_version());
+
+        decoder.push(encoder.encode(&messages::SetStateCommandMessage {
+            key: Bytes::from_static(b"my-key"),
+            ..Default::default()
+        }));
+        // Custom entry: printed as raw bytes
+        decoder.push(Bytes::from_static(&[
+            0xFC, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xAB, 0xCD,
+        ]));
+
+        let msg = decoder.consume_next().unwrap().unwrap();
+        let debug = msg.proto_debug();
+        assert!(debug.starts_with("SetStateCommandMessage {"), "{debug}");
+        assert!(debug.contains("key: b\"my-key\""), "{debug}");
+
+        let msg = decoder.consume_next().unwrap().unwrap();
+        assert_eq!(msg.ty(), MessageType::CustomEntry(0xFC01));
+        assert_eq!(msg.proto_debug(), "[ab, cd]");
     }
 
     #[test]

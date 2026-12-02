@@ -1,0 +1,18 @@
+[package]
+name = "service-protocol-wireshark-dissector"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+description = "Wireshark dissector for the Restate service protocol"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+restate-sdk-shared-core = { path = "..", features = ["_protocol"] }
+
+bytes = "1.10"
+thiserror = "2.0"
+# Lua: pick the feature matching the Lua version of your Wireshark build (see README.md)
+mlua = { version = "0.12.1", features = ["module", "macros", "lua55"] }

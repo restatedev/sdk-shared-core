@@ -7,6 +7,10 @@ mod headers;
 #[cfg(feature = "request_identity")]
 mod request_identity;
 mod retries;
+#[cfg(feature = "_protocol")]
+#[doc(hidden)]
+pub mod service_protocol;
+#[cfg(not(feature = "_protocol"))]
 mod service_protocol;
 #[cfg(feature = "sql")]
 pub mod sql;

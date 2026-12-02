@@ -10,22 +10,22 @@
 
 mod encoding;
 mod header;
-pub(crate) mod messages;
+pub mod messages;
 mod version;
 
-pub(crate) use encoding::{Decoder, DecodingError, Encoder, RawMessage};
-pub(crate) use header::{MessageFlags, MessageHeader, MessageType};
-pub(crate) use version::ContentTypeError;
+pub use encoding::{Decoder, DecodingError, Encoder, RawMessage};
+pub use header::{MessageFlags, MessageHeader, MessageType};
+pub use version::ContentTypeError;
 pub use version::Version;
 
-pub(crate) type NotificationId = messages::notification_template::Id;
-pub(crate) type NotificationResult = messages::notification_template::Result;
-pub(crate) type CompletionId = u32;
+pub type NotificationId = messages::notification_template::Id;
+pub type NotificationResult = messages::notification_template::Result;
+pub type CompletionId = u32;
 
 #[derive(Debug)]
-pub(crate) struct Notification {
-    pub(crate) id: NotificationId,
-    pub(crate) result: NotificationResult,
+pub struct Notification {
+    pub id: NotificationId,
+    pub result: NotificationResult,
 }
 
 impl NotificationResult {
