@@ -167,7 +167,7 @@ fn await_twice_the_same_handle() {
                     nested_futures: empty(),
                     combinator_type: eq(CombinatorType::FirstCompleted as i32)
                 })),
-                executing_side_effects: eq(false)
+                not_suspendable: eq(false)
             })
         );
     }
@@ -301,7 +301,7 @@ mod do_await {
             let reduced = self.translate_to_handles(reduced);
             let expected_awaiting_on_msg = AwaitingOnMessage {
                 awaiting_on: Some(self.vm.resolve_unresolved_future(reduced)),
-                executing_side_effects: false,
+                not_suspendable: false,
             };
 
             // This should not perform any mutations.
@@ -773,7 +773,7 @@ fn awaiting_on_shrinks_across_calls() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            executing_side_effects: eq(false)
+            not_suspendable: eq(false)
         })
     );
 
@@ -789,7 +789,7 @@ fn awaiting_on_shrinks_across_calls() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            executing_side_effects: eq(false)
+            not_suspendable: eq(false)
         })
     );
 
@@ -807,7 +807,7 @@ fn awaiting_on_shrinks_across_calls() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            executing_side_effects: eq(false)
+            not_suspendable: eq(false)
         })
     );
 

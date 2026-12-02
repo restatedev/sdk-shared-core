@@ -61,7 +61,7 @@ impl TransitionAndReturn<Context, Heartbeat> for State {
                 combinator_type: CombinatorType::FirstCompleted as i32,
                 ..Default::default()
             }),
-            executing_side_effects: true,
+            not_suspendable: true,
         });
         Ok((self, ()))
     }

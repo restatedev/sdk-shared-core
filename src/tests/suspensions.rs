@@ -204,7 +204,7 @@ fn when_notify_completion_then_notify_await_point_then_notify_input_closed_then_
                 })],
                 combinator_type: eq(messages::CombinatorType::FirstCompleted as i32)
             })),
-            executing_side_effects: eq(false)
+            not_suspendable: eq(false)
         })
     );
     assert_that!(

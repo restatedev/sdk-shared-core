@@ -91,7 +91,7 @@ fn enter_then_propose_completion_then_suspend() {
                 nested_futures: empty(),
                 combinator_type: eq(messages::CombinatorType::FirstCompleted as i32)
             })),
-            executing_side_effects: eq(false)
+            not_suspendable: eq(false)
         })
     );
     assert_that!(
@@ -731,7 +731,7 @@ mod v7_with_ack {
                     waiting_signals: eq(vec![1]),
                     combinator_type: eq(messages::CombinatorType::FirstCompleted as i32)
                 })),
-                executing_side_effects: eq(false)
+                not_suspendable: eq(false)
             })
         );
         assert_that!(

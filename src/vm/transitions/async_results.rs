@@ -170,7 +170,7 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                         awaiting_on: Some(
                             async_results.resolve_unresolved_future(unresolved_future),
                         ),
-                        executing_side_effects: false,
+                        not_suspendable: false,
                     })
                 }
 
