@@ -1,7 +1,7 @@
 use crate::error::{CommandMetadata, NotificationMetadata};
 use crate::service_protocol::messages::AwaitingOnMessage;
 use crate::service_protocol::{MessageType, NotificationId, CANCEL_SIGNAL_ID};
-use crate::vm::async_results_state::ResolveFutureResult;
+use crate::vm::async_results_state::{PendingFuture, ResolveFutureResult};
 use crate::vm::context::Context;
 use crate::vm::errors::{
     input_closed_while_waiting_ephemeral_notifications, UncompletedDoProgressDuringReplay,
@@ -31,8 +31,10 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                 ref run_state,
                 ..
             } => {
-                let ResolveFutureResult::WaitExternalInput(unresolved_future) =
-                    async_results.try_resolve_future(unresolved_future)
+                let ResolveFutureResult::WaitExternalInput(PendingFuture {
+                    handles: awaiting_on_handles,
+                    ..
+                }) = async_results.try_resolve_future(unresolved_future)
                 else {
                     // We're good, let's give back control to user code
                     return Ok((self, Ok(AwaitResponse::AnyCompleted)));
@@ -54,7 +56,6 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                 // the journal was originally created.
 
                 // Prepare error metadata here, we gotta be nice to make sure users can debug this
-                let awaiting_on_handles = unresolved_future.handles();
                 let notification_ids =
                     async_results.resolve_notification_handles(&awaiting_on_handles);
                 let mut known_notification_metadata = HashMap::with_capacity(2);
@@ -110,14 +111,15 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                 ref ephemeral_commands,
                 ..
             } => {
-                let ResolveFutureResult::WaitExternalInput(unresolved_future) =
-                    async_results.try_resolve_future(unresolved_future)
+                let ResolveFutureResult::WaitExternalInput(PendingFuture {
+                    future: unresolved_future,
+                    handles: awaiting_on_handles,
+                    resolvable_by_run_acks,
+                }) = async_results.try_resolve_future(unresolved_future)
                 else {
                     // We're good, let's give back control to user code
                     return Ok((self, Ok(AwaitResponse::AnyCompleted)));
                 };
-
-                let awaiting_on_handles = unresolved_future.handles();
 
                 // We couldn't find any notification for the given ids, let's check if there's some run to execute
                 if let Some(run_to_execute) = run_state.try_execute_run(&awaiting_on_handles) {
@@ -155,6 +157,13 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                 // The only thing we can do at this point is to wait for some notification from the runtime,
                 // which will be received reading from input.
 
+                // We consider ourselves not suspendable if we're either executing any run,
+                // or the current future is resolvable by run acks, because:
+                // * We don't want to interrupt user workload inside ctx.run
+                // * Runtime in normal operations will send us fast enough run acks
+                // * Runtime in a bad state will tear down the stream eventually, hence marking ourselves suspendable wont be useful
+                let waiting_useful_run_work = run_state.any_executing() || resolvable_by_run_acks;
+
                 // Before returning, let's see if we need to send AwaitingOnMessage.
                 // An empty future awaits nothing but ephemeral commands' notifications,
                 // which Restate answers anyway: there's nothing to tell it about.
@@ -162,7 +171,7 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                     && !awaiting_on_handles.is_empty()
                     && match context.awaiting_on_policy {
                         AwaitingOnPolicy::SendAlways => true,
-                        AwaitingOnPolicy::DontSendWhenExecutingRun => !run_state.any_executing(),
+                        AwaitingOnPolicy::DontSendWhenExecutingRun => !waiting_useful_run_work,
                         AwaitingOnPolicy::DontSend => false,
                     }
                 {
@@ -170,8 +179,11 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                         awaiting_on: Some(
                             async_results.resolve_unresolved_future(unresolved_future),
                         ),
-                        executing_side_effects: false,
+                        // We mark ourselves not suspendable only if we're doing useful run work, see above.
+                        not_suspendable: waiting_useful_run_work,
                     })
+                } else {
+                    // Not sending the AwaitingOnMesssage is implicitly interpreted by the runtime as not suspendable.
                 }
 
                 // Nothing else can be done, we need more input

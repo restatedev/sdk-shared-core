@@ -36,7 +36,20 @@ pub(crate) enum ResolveFutureResult {
     // The shared core has enough information to unblock the SDK, allowing it to take notifications.
     AnyCompleted,
     // The shared core needs some external input to make progress on this future.
-    WaitExternalInput(UnresolvedFuture),
+    WaitExternalInput(PendingFuture),
+}
+
+#[derive(Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+pub(crate) struct PendingFuture {
+    // The future, trimmed of the completed nodes.
+    pub(crate) future: UnresolvedFuture,
+    // The leaf handles of the trimmed future.
+    pub(crate) handles: Vec<NotificationHandle>,
+    // True if the future would complete once the proposed run completions waiting for their ack get acked.
+    // This information IS NOT DETERMINISTIC, thus it must not be used to drive user code.
+    // This can be used only to decide what to send in the AwaitingOnMessage.
+    pub(crate) resolvable_by_run_acks: bool,
 }
 
 impl AsyncResultsState {
@@ -204,11 +217,14 @@ impl AsyncResultsState {
         //
         // Wanna understand this better? In _try_resolve_future change all the Err to Ok, then run the unit tests below.
 
+        let mut pending_handles = Vec::new();
         loop {
-            let reduce_future_res = self._try_resolve_future(&mut unresolved_future);
+            pending_handles.clear();
+            let reduce_future_res =
+                self._try_resolve_future(&mut unresolved_future, &mut pending_handles);
 
             match reduce_future_res {
-                Ok(handle_state) if handle_state.is_completed() => {
+                Ok(lanes) if lanes.state.is_completed() => {
                     // Future is completed!
                     return ResolveFutureResult::AnyCompleted;
                 }
@@ -217,13 +233,17 @@ impl AsyncResultsState {
                     // We need to give chance to the SDK to consume the new notifications.
                     return ResolveFutureResult::AnyCompleted;
                 }
-                Ok(_) => {
+                Ok(lanes) => {
                     // HandleState is not completed
 
                     // If we pop some element from the notification queue, we can try to resolve the future again.
                     // Otherwise, the only possible way to make progress now is either reading from input stream, or running a ctx.run if any.
                     if !self.pop_notification_queue() {
-                        return ResolveFutureResult::WaitExternalInput(unresolved_future);
+                        return ResolveFutureResult::WaitExternalInput(PendingFuture {
+                            future: unresolved_future,
+                            handles: pending_handles,
+                            resolvable_by_run_acks: lanes.state_resolving_acks.is_completed(),
+                        });
                     }
                 }
             }
@@ -234,15 +254,36 @@ impl AsyncResultsState {
     fn _try_resolve_future(
         &self,
         unresolved_future: &mut UnresolvedFuture,
-    ) -> Result<HandleState, HandleState> {
+        pending_handles: &mut Vec<NotificationHandle>,
+    ) -> Result<ResolutionState, HandleState> {
         match unresolved_future {
-            UnresolvedFuture::Single(h) => Ok(self.resolve_handle_state(*h)),
+            UnresolvedFuture::Single(h) => {
+                let now = self.resolve_handle_state(*h);
+                if now.is_completed() {
+                    // Shortcircuit in this case, as the handle is completed.
+                    return Ok(ResolutionState {
+                        state: now,
+                        state_resolving_acks: now,
+                    });
+                }
+                // Still pending: this handle is part of the trimmed tree.
+                pending_handles.push(*h);
+                Ok(ResolutionState {
+                    state: now,
+                    state_resolving_acks: self.resolve_handle_state_after_run_ack(*h),
+                })
+            }
             UnresolvedFuture::FirstCompleted(futures) | UnresolvedFuture::Unknown(futures) => {
                 let mut any_completed = false;
+                let mut any_completed_resolving_acks = false;
                 for fut in futures.iter_mut() {
-                    if self._try_resolve_future(fut)?.is_completed() {
+                    let res = self._try_resolve_future(fut, pending_handles)?;
+                    if res.state.is_completed() {
                         any_completed = true;
                         break;
+                    }
+                    if res.state_resolving_acks.is_completed() {
+                        any_completed_resolving_acks = true;
                     }
                 }
 
@@ -251,64 +292,135 @@ impl AsyncResultsState {
                     futures.clear();
                     // First completed short-circuits!
                     Err(HandleState::Succeeded)
+                } else if any_completed_resolving_acks {
+                    // Not short-circuiting -> even if this is an ack, and it succeeds, other siblings are not, so we need to move on.
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Succeeded,
+                    })
                 } else {
-                    Ok(HandleState::Pending)
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Pending,
+                    })
                 }
             }
             UnresolvedFuture::AllCompleted(futures) => {
                 // Wait for every child to complete
+                let mut all_completed_resolving_acks = true;
                 let mut i = 0;
                 while i < futures.len() {
-                    if self._try_resolve_future(&mut futures[i])?.is_completed() {
+                    let res = self._try_resolve_future(&mut futures[i], pending_handles)?;
+                    if res.state.is_completed() {
                         futures.swap_remove(i);
                     } else {
+                        if !res.state_resolving_acks.is_completed() {
+                            all_completed_resolving_acks = false;
+                        }
                         i += 1;
                     }
                 }
                 if futures.is_empty() {
-                    Ok(HandleState::Succeeded)
+                    Ok(ResolutionState {
+                        state: HandleState::Succeeded,
+                        state_resolving_acks: HandleState::Succeeded,
+                    })
+                } else if all_completed_resolving_acks {
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Succeeded,
+                    })
                 } else {
-                    Ok(HandleState::Pending)
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Pending,
+                    })
                 }
             }
             UnresolvedFuture::FirstSucceededOrAllFailed(futures) => {
                 // First success wins; fail only if all fail
+                let mut any_succeeded_resolving_acks = false;
+                let mut all_failed_resolving_acks = true;
                 let mut i = 0;
                 while i < futures.len() {
-                    let state = self._try_resolve_future(&mut futures[i])?;
-                    if state == HandleState::Succeeded {
+                    let res = self._try_resolve_future(&mut futures[i], pending_handles)?;
+                    if res.state == HandleState::Succeeded {
                         futures.clear();
                         return Err(HandleState::Succeeded);
-                    } else if state == HandleState::Failed {
+                    } else if res.state == HandleState::Failed {
                         futures.swap_remove(i);
                     } else {
+                        if res.state_resolving_acks == HandleState::Succeeded {
+                            any_succeeded_resolving_acks = true;
+                        } else if res.state_resolving_acks == HandleState::Pending {
+                            all_failed_resolving_acks = false;
+                        }
                         i += 1;
                     }
                 }
                 if futures.is_empty() {
-                    Ok(HandleState::Failed)
+                    Ok(ResolutionState {
+                        state: HandleState::Failed,
+                        state_resolving_acks: HandleState::Failed,
+                    })
+                } else if any_succeeded_resolving_acks {
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Succeeded,
+                    })
+                } else if all_failed_resolving_acks {
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Failed,
+                    })
                 } else {
-                    Ok(HandleState::Pending)
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Pending,
+                    })
                 }
             }
             UnresolvedFuture::AllSucceededOrFirstFailed(futures) => {
                 // All must succeed; first failure short-circuits
+                let mut any_failed_resolving_acks = false;
+                let mut all_succeeded_resolving_acks = true;
                 let mut i = 0;
                 while i < futures.len() {
-                    let state = self._try_resolve_future(&mut futures[i])?;
-                    if state == HandleState::Failed {
+                    let res = self._try_resolve_future(&mut futures[i], pending_handles)?;
+                    if res.state == HandleState::Failed {
                         futures.clear();
                         return Err(HandleState::Failed);
-                    } else if state == HandleState::Succeeded {
+                    } else if res.state == HandleState::Succeeded {
                         futures.swap_remove(i);
                     } else {
+                        if res.state_resolving_acks == HandleState::Failed {
+                            any_failed_resolving_acks = true;
+                        } else if res.state_resolving_acks == HandleState::Pending {
+                            all_succeeded_resolving_acks = false;
+                        }
                         i += 1;
                     }
                 }
                 if futures.is_empty() {
-                    Ok(HandleState::Succeeded)
+                    Ok(ResolutionState {
+                        state: HandleState::Succeeded,
+                        state_resolving_acks: HandleState::Succeeded,
+                    })
+                } else if any_failed_resolving_acks {
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Failed,
+                    })
+                } else if all_succeeded_resolving_acks {
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Succeeded,
+                    })
                 } else {
-                    Ok(HandleState::Pending)
+                    Ok(ResolutionState {
+                        state: HandleState::Pending,
+                        state_resolving_acks: HandleState::Pending,
+                    })
                 }
             }
         }
@@ -346,6 +458,19 @@ impl AsyncResultsState {
             .and_then(VecDeque::front)
         {
             Some(notif) if notif.is_failure() => HandleState::Failed,
+            Some(_) => HandleState::Succeeded,
+            None => HandleState::Pending,
+        }
+    }
+
+    // State of the handle once the proposed run completions waiting for their ack get acked.
+    fn resolve_handle_state_after_run_ack(&self, handle: NotificationHandle) -> HandleState {
+        let Some(NotificationId::CompletionId(completion_id)) = self.handle_mapping.get(&handle)
+        else {
+            return HandleState::Pending;
+        };
+        match self.cached_run_completions.get(completion_id) {
+            Some(res) if res.is_failure() => HandleState::Failed,
             Some(_) => HandleState::Succeeded,
             None => HandleState::Pending,
         }
@@ -473,7 +598,7 @@ impl AsyncResultsState {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum HandleState {
     Succeeded,
     Failed,
@@ -486,6 +611,15 @@ impl HandleState {
     }
 }
 
+// State of a future node, now and once the proposed run completions waiting for their ack get acked.
+#[derive(Debug, Clone, Copy)]
+struct ResolutionState {
+    state: HandleState,
+    /// Used to compute the state of the future in case acks would be all received.
+    state_resolving_acks: HandleState,
+}
+
+#[cfg(test)]
 impl UnresolvedFuture {
     pub(crate) fn handles(&self) -> Vec<NotificationHandle> {
         let mut handles = vec![];
@@ -509,16 +643,16 @@ impl UnresolvedFuture {
 mod tests {
     use super::*;
 
-    use super::ResolveFutureResult::*;
     use crate::service_protocol::messages::{Failure, Void};
     use crate::service_protocol::{Notification, NotificationId, NotificationResult};
     use crate::{
         all_completed, all_succeeded_or_first_failed, first_completed,
-        first_succeeded_or_all_failed, unknown,
+        first_succeeded_or_all_failed, single, unknown,
     };
     use bytes::Bytes;
     use googletest::prelude::*;
     use pastey::paste;
+    use Res::*;
 
     // --- Helpers ---
 
@@ -553,6 +687,20 @@ mod tests {
         state
     }
 
+    fn state_with_run_acks(
+        enqueued: impl IntoIterator<Item = Notification>,
+        waiting_ack: impl IntoIterator<Item = Notification>,
+    ) -> AsyncResultsState {
+        let mut state = state(enqueued);
+        for notification in waiting_ack {
+            let NotificationId::CompletionId(id) = notification.id else {
+                unreachable!()
+            };
+            state.cache_run_completion(id, notification.result);
+        }
+        state
+    }
+
     fn handles(handles: impl IntoIterator<Item = (u32, NotificationId)>) -> AsyncResultsState {
         let mut state = AsyncResultsState::default();
         for (handle, id) in handles {
@@ -561,14 +709,39 @@ mod tests {
         state
     }
 
+    #[derive(Debug, Eq, PartialEq)]
+    enum Res {
+        Resolved,
+        Unresolved(UnresolvedFuture),
+        ResolvedByAcks(UnresolvedFuture),
+    }
+
     macro_rules! test_try_future_resolve {
         ($test_name:ident: $state:expr, $input:expr => $expected:expr) => {
             paste! {
                 #[test]
                 fn [<try_resolve_ $test_name>] () {
                     let mut state = $state;
-                    let fut: UnresolvedFuture = ($input).into();
-                    assert_eq!(state.try_resolve_future(fut), $expected);
+                    let resolved = match state.try_resolve_future($input.into()) {
+                        ResolveFutureResult::AnyCompleted => Resolved,
+                        ResolveFutureResult::WaitExternalInput(PendingFuture {
+                            future,
+                            mut handles,
+                            resolvable_by_run_acks,
+                        }) => {
+                            let mut expected_handles = future.handles();
+                            handles.sort();
+                            expected_handles.sort();
+                            assert_eq!(handles, expected_handles);
+                            if resolvable_by_run_acks {
+                                ResolvedByAcks(future)
+                            } else {
+                                Unresolved(future)
+                            }
+                        }
+                    };
+
+                    assert_eq!(resolved, $expected);
                 }
             }
         };
@@ -590,264 +763,321 @@ mod tests {
     // ==================== Single ====================
 
     test_try_future_resolve!(single_succeeded:
-        state([success(1)]), 1 => AnyCompleted);
+        state([success(1)]), 1 => Resolved);
     test_try_future_resolve!(single_failed:
-        state([failure(1)]), 1 => AnyCompleted);
+        state([failure(1)]), 1 => Resolved);
     test_try_future_resolve!(single_pending:
-        state([]), 1 => WaitExternalInput(1.into()));
+        state([]), 1 => Unresolved(single!(1)));
 
     // ==================== FirstCompleted ====================
 
     test_try_future_resolve!(first_completed_none_ready:
         state([]), first_completed!(1, 2, 3)
-        => WaitExternalInput(first_completed!(1, 2, 3)));
+        => Unresolved(first_completed!(1, 2, 3)));
     test_try_future_resolve!(first_completed_one_succeeded:
         state([success(2)]), first_completed!(1, 2, 3)
-        => AnyCompleted);
+        => Resolved);
     // Resolves on any completion, even failure
     test_try_future_resolve!(first_completed_one_failed:
         state([failure(1)]), first_completed!(1, 2, 3)
-        => AnyCompleted);
+        => Resolved);
     // first_completed(1, unknown(2)) — unknown(2) completes
     test_try_future_resolve!(first_completed_with_unknown_resolves:
         state([success(2)]), first_completed!(1, unknown!(2))
-        => AnyCompleted);
+        => Resolved);
     // first_completed(unknown(all_completed(1, 2)), 3) — completing 3 resolves
     test_try_future_resolve!(first_completed_unknown_wrapping_combinator_resolves_on_leaf:
         state([success(3)]),
         first_completed!(unknown!(all_completed!(1, 2)), 3)
-        => AnyCompleted);
+        => Resolved);
     // Completing 1 alone doesn't resolve: unknown(all_completed(1,2)) needs both
     test_try_future_resolve!(first_completed_unknown_wrapping_combinator_partial_inner:
         state([success(1)]),
         first_completed!(unknown!(all_completed!(1, 2)), 3)
-        => WaitExternalInput(first_completed!(unknown!(all_completed!(2)), 3)));
+        => Unresolved(first_completed!(unknown!(all_completed!(2)), 3)));
     // Completing 1 and 2 resolves
     test_try_future_resolve!(first_completed_unknown_wrapping_combinator_inner_done:
         state([success(1), success(2)]),
         first_completed!(unknown!(all_completed!(1, 2)), 3)
-        => AnyCompleted);
+        => Resolved);
     // Completing just 1 is NOT enough
     test_try_future_resolve!(deep_unknown_not_prematurely_resolved:
         state([success(1)]),
         first_completed!(unknown!(all_completed!(1, unknown!(2))))
-        => WaitExternalInput(first_completed!(unknown!(all_completed!(unknown!(2))))));
+        => Unresolved(first_completed!(unknown!(all_completed!(unknown!(2))))));
     test_try_future_resolve!(deep_unknown_resolves_when_all_done:
         state([success(1), success(2)]),
         first_completed!(unknown!(all_completed!(1, unknown!(2))))
-        => AnyCompleted);
+        => Resolved);
 
     // ==================== AllCompleted ====================
 
     test_try_future_resolve!(all_completed_none_ready:
         state([]), all_completed!(1, 2, 3)
-        => WaitExternalInput(all_completed!(1, 2, 3)));
+        => Unresolved(all_completed!(1, 2, 3)));
     test_try_future_resolve!(all_completed_partial:
         state([success(1), failure(3)]), all_completed!(1, 2, 3)
-        => WaitExternalInput(all_completed!(2)));
+        => Unresolved(all_completed!(2)));
     test_try_future_resolve!(all_completed_all_done:
         state([success(1), failure(2)]), all_completed!(1, 2)
-        => AnyCompleted);
+        => Resolved);
     // Handle 1 completes but unknown(2) still pending
     test_try_future_resolve!(all_completed_with_unknown_partial:
         state([success(1)]), all_completed!(1, unknown!(2))
-        => WaitExternalInput(all_completed!(unknown!(2))));
+        => Unresolved(all_completed!(unknown!(2))));
     test_try_future_resolve!(all_completed_with_unknown_all_done:
         state([success(1), success(2)]), all_completed!(1, unknown!(2))
-        => AnyCompleted);
+        => Resolved);
 
     // ==================== FirstSucceededOrAllFailed ====================
 
     test_try_future_resolve!(first_succeeded_or_all_failed_none_ready:
         state([]), first_succeeded_or_all_failed!(1, 2, 3)
-        => WaitExternalInput(first_succeeded_or_all_failed!(1, 2, 3)));
+        => Unresolved(first_succeeded_or_all_failed!(1, 2, 3)));
     test_try_future_resolve!(first_succeeded_or_all_failed_one_succeeded:
         state([success(2)]), first_succeeded_or_all_failed!(1, 2, 3)
-        => AnyCompleted);
+        => Resolved);
     // swap_remove changes order
     test_try_future_resolve!(first_succeeded_or_all_failed_some_failed_some_pending:
         state([failure(1)]), first_succeeded_or_all_failed!(1, 2, 3)
-        => WaitExternalInput(first_succeeded_or_all_failed!(3, 2)));
+        => Unresolved(first_succeeded_or_all_failed!(3, 2)));
     test_try_future_resolve!(first_succeeded_or_all_failed_all_failed:
         state([failure(1), failure(2)]), first_succeeded_or_all_failed!(1, 2)
-        => AnyCompleted);
+        => Resolved);
 
     test_try_future_resolve!(fsaf_asff_unknown_success:
         state([success(3)]),
         first_succeeded_or_all_failed!(1, all_succeeded_or_first_failed!(2, unknown!(3)))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(fsaf_asff_unknown_failure:
         state([failure(3)]),
         first_succeeded_or_all_failed!(1, all_succeeded_or_first_failed!(2, unknown!(3)))
-        => AnyCompleted);
+        => Resolved);
     // 1 fails → fsaf prunes it, fsaf(2) still pending. 3 still pending.
     test_try_future_resolve!(nested_fsaf_asff_partial:
         state([failure(1)]),
         first_succeeded_or_all_failed!(1, all_succeeded_or_first_failed!(2, unknown!(3)))
-        => WaitExternalInput(first_succeeded_or_all_failed!(all_succeeded_or_first_failed!(2, unknown!(3)))));
+        => Unresolved(first_succeeded_or_all_failed!(all_succeeded_or_first_failed!(2, unknown!(3)))));
     // fsaf(1, all_completed(2, unknown(3))) — deep extraction
     test_try_future_resolve!(fsaf_with_nested_unknown_in_all_completed:
         state([success(3)]),
         first_succeeded_or_all_failed!(1, all_completed!(2, unknown!(3)))
-        => AnyCompleted);
+        => Resolved);
     // fsaf(1, unknown(asff(2, 3))) → unknown(1, asff(2, 3))
     test_try_future_resolve!(fsaf_unknown_asff_resolves_when_inner_done:
         state([success(2), success(3)]),
         first_succeeded_or_all_failed!(1, unknown!(all_succeeded_or_first_failed!(2, 3)))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(fsaf_unknown_asff_inner_failure_resolves:
         state([failure(2)]),
         first_succeeded_or_all_failed!(1, unknown!(all_succeeded_or_first_failed!(2, 3)))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(fsaf_unknown_asff_inner_partial:
         state([success(2)]),
         first_succeeded_or_all_failed!(1, unknown!(all_succeeded_or_first_failed!(2, 3)))
-        => WaitExternalInput(first_succeeded_or_all_failed!(1, unknown!(all_succeeded_or_first_failed!(3)))));
+        => Unresolved(first_succeeded_or_all_failed!(1, unknown!(all_succeeded_or_first_failed!(3)))));
 
     // ==================== AllSucceededOrFirstFailed ====================
 
     test_try_future_resolve!(all_succeeded_or_first_failed_none_ready:
         state([]), all_succeeded_or_first_failed!(1, 2, 3)
-        => WaitExternalInput(all_succeeded_or_first_failed!(1, 2, 3)));
+        => Unresolved(all_succeeded_or_first_failed!(1, 2, 3)));
     test_try_future_resolve!(all_succeeded_or_first_failed_all_succeeded:
         state([success(1), success(2)]), all_succeeded_or_first_failed!(1, 2)
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(all_succeeded_or_first_failed_one_failed:
         state([failure(2)]), all_succeeded_or_first_failed!(1, 2, 3)
-        => AnyCompleted);
+        => Resolved);
     // swap_remove changes order
     test_try_future_resolve!(all_succeeded_or_first_failed_some_succeeded_some_pending:
         state([success(1)]), all_succeeded_or_first_failed!(1, 2, 3)
-        => WaitExternalInput(all_succeeded_or_first_failed!(3, 2)));
+        => Unresolved(all_succeeded_or_first_failed!(3, 2)));
     // Inner failure propagates up
     test_try_future_resolve!(promise_all_short_circuits_on_nested_failure:
         state([failure(2)]),
         all_succeeded_or_first_failed!(all_succeeded_or_first_failed!(1, 2), 3)
-        => AnyCompleted);
+        => Resolved);
 
     // asff(1, unknown(2)) → unknown(1, 2). Failure of 2 wakes.
     test_try_future_resolve!(asff_with_unknown_shortcircuits:
         state([failure(2)]),
         all_succeeded_or_first_failed!(1, unknown!(2))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(asff_unknown_fsaf_resolves_on_leaf:
         state([success(1)]),
         all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(3, 4)))
-        => WaitExternalInput(all_succeeded_or_first_failed!(unknown!(2, first_succeeded_or_all_failed!(3, 4)))));
+        => Unresolved(all_succeeded_or_first_failed!(unknown!(2, first_succeeded_or_all_failed!(3, 4)))));
     test_try_future_resolve!(asff_unknown_fsaf_resolves_on_inner_fsaf_success:
         state([success(3)]),
         all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(3, 4)))
-        => AnyCompleted);
+        => Resolved);
     // 3 fails but 4 pending → fsaf pending → nothing AnyCompleted
     test_try_future_resolve!(asff_unknown_fsaf_failure_doesnt_resolve:
         state([failure(3)]),
         all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(3, 4)))
-        => WaitExternalInput(all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(4)))));
+        => Unresolved(all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(4)))));
     // Both 3 and 4 fail → fsaf AnyCompleted → unknown wakes
     test_try_future_resolve!(asff_unknown_fsaf_all_inner_fail:
         state([failure(3), failure(4)]),
         all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(3, 4)))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(asff_unknown_fsaf_pending:
         state([]),
         all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(3, 4)))
-        => WaitExternalInput(all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(3, 4)))));
+        => Unresolved(all_succeeded_or_first_failed!(1, unknown!(2, first_succeeded_or_all_failed!(3, 4)))));
 
     test_try_future_resolve!(asff_unknown_all_completed_with_unknown_partial_1:
         state([success(1)]),
         all_succeeded_or_first_failed!(1, unknown!(all_completed!(2, unknown!(3))))
-        => WaitExternalInput(all_succeeded_or_first_failed!(unknown!(all_completed!(2, unknown!(3))))));
+        => Unresolved(all_succeeded_or_first_failed!(unknown!(all_completed!(2, unknown!(3))))));
     test_try_future_resolve!(asff_unknown_all_completed_with_unknown_partial_2:
         state([success(2)]),
         all_succeeded_or_first_failed!(1, unknown!(all_completed!(2, unknown!(3))))
-        => WaitExternalInput(all_succeeded_or_first_failed!(1, unknown!(all_completed!(unknown!(3))))));
+        => Unresolved(all_succeeded_or_first_failed!(1, unknown!(all_completed!(unknown!(3))))));
     test_try_future_resolve!(asff_unknown_all_completed_with_unknown_shortcircuits_failure:
         state([failure(1)]),
         all_succeeded_or_first_failed!(1, unknown!(all_completed!(2, unknown!(3))))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(asff_unknown_all_completed_with_unknown_all_done:
         state([success(2), success(3)]),
         all_succeeded_or_first_failed!(1, unknown!(all_completed!(2, unknown!(3))))
-        => AnyCompleted);
+        => Resolved);
 
     test_try_future_resolve!(asff_with_nested_first_completed:
         state([failure(2)]),
         all_succeeded_or_first_failed!(first_completed!(1, 2), first_completed!(3, 4))
-        => AnyCompleted);
+        => Resolved);
 
     test_try_future_resolve!(asff_with_nested_all_completed:
         state([failure(1), failure(2)]),
         all_succeeded_or_first_failed!(all_completed!(1, 2), all_completed!(3, 4))
-         => WaitExternalInput(all_succeeded_or_first_failed!(all_completed!(3, 4))));
+         => Unresolved(all_succeeded_or_first_failed!(all_completed!(3, 4))));
     test_try_future_resolve!(asff_with_nested_all_completed_only_one_resolved:
         state([failure(1)]),
         all_succeeded_or_first_failed!(all_completed!(1, 2), all_completed!(3, 4))
-         => WaitExternalInput(all_succeeded_or_first_failed!(all_completed!(2), all_completed!(3, 4))));
+         => Unresolved(all_succeeded_or_first_failed!(all_completed!(2), all_completed!(3, 4))));
 
     // ==================== Unknown ====================
 
     test_try_future_resolve!(unknown_none_ready:
         state([]), unknown!(1, 2)
-        => WaitExternalInput(unknown!(1, 2)));
+        => Unresolved(unknown!(1, 2)));
     test_try_future_resolve!(unknown_one_ready:
         state([success(2)]), unknown!(1, 2)
-        => AnyCompleted);
+        => Resolved);
 
     // ==================== Nested combinators ====================
 
     test_try_future_resolve!(nested_all_inside_first_completed:
         state([success(3)]), first_completed!(all_completed!(1, 2), 3)
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(nested_first_completed_inside_all_partial:
         state([success(1)]),
         all_completed!(first_completed!(1, 2), first_completed!(3, 4))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(nested_first_completed_inside_all_complete:
         state([success(1), success(4)]),
         all_completed!(first_completed!(1, 2), first_completed!(3, 4))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(nested_asff_inside_all_partial:
         state([failure(1)]),
         all_completed!(all_succeeded_or_first_failed!(1, 2), first_completed!(3, 4))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(nested_fsaf_inside_all_partial:
         state([success(1)]),
         all_completed!(first_succeeded_or_all_failed!(1, 2), first_completed!(3, 4))
-        => AnyCompleted);
+        => Resolved);
 
     // ==================== Duplicated leaves and subtrees ====================
 
     test_try_future_resolve!(duplicated_leaf_in_all_completed:
         state([success(1)]), all_completed!(1, 1)
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_leaf_in_first_completed:
         state([success(1)]), first_completed!(1, 1, 2)
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_leaf_failure_in_promise_all:
         state([failure(1)]), all_succeeded_or_first_failed!(1, 1, 2)
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_leaf_success_in_promise_any:
         state([success(1)]), first_succeeded_or_all_failed!(1, 1)
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_leaf_across_nested_combinators:
         state([success(1)]),
         all_completed!(first_completed!(1, 2), first_completed!(1, 3))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_subtree_all_succeeded:
         state([success(1), success(2)]),
         all_completed!(all_succeeded_or_first_failed!(1, 2), all_succeeded_or_first_failed!(1, 2))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_subtree_with_failure:
         state([failure(1)]),
         all_completed!(all_succeeded_or_first_failed!(1, 2), all_succeeded_or_first_failed!(1, 2))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_leaf_with_unknown_in_all_completed:
         state([success(1)]),
         all_completed!(1, unknown!(1, 2))
-        => AnyCompleted);
+        => Resolved);
     test_try_future_resolve!(duplicated_leaf_partial_resolution:
         state([success(1)]), all_completed!(1, 2, 1)
-        => WaitExternalInput(all_completed!(2)));
+        => Unresolved(all_completed!(2)));
+
+    // ==================== Resolvable by run acks ====================
+
+    test_try_future_resolve!(run_ack_single:
+        state_with_run_acks([], [success(1)]), 1
+        => ResolvedByAcks(single!(1)));
+    test_try_future_resolve!(run_ack_single_failure:
+        state_with_run_acks([], [failure(1)]), 1
+        => ResolvedByAcks(single!(1)));
+    test_try_future_resolve!(run_ack_single_other_run:
+        state_with_run_acks([], [success(2)]), 1
+        => Unresolved(single!(1)));
+    test_try_future_resolve!(run_ack_first_completed:
+        state_with_run_acks([], [success(2)]), first_completed!(1, 2)
+        => ResolvedByAcks(first_completed!(1, 2)));
+    test_try_future_resolve!(run_ack_unknown:
+        state_with_run_acks([], [failure(2)]), unknown!(1, 2)
+        => ResolvedByAcks(unknown!(1, 2)));
+    test_try_future_resolve!(run_ack_all_completed_partial:
+        state_with_run_acks([], [success(1)]), all_completed!(1, 2)
+        => Unresolved(all_completed!(1, 2)));
+    test_try_future_resolve!(run_ack_all_completed_all_runs:
+        state_with_run_acks([], [success(1), failure(2)]), all_completed!(1, 2)
+        => ResolvedByAcks(all_completed!(1, 2)));
+    // 1 completed now gets trimmed (swap_remove changes order), 2 waits for the ack, 3 pending
+    test_try_future_resolve!(run_ack_all_completed_mixed_ready_and_run:
+        state_with_run_acks([success(1)], [success(2)]), all_completed!(1, 2, 3)
+        => Unresolved(all_completed!(3, 2)));
+    test_try_future_resolve!(run_ack_all_completed_ready_and_run:
+        state_with_run_acks([success(1)], [success(2)]), all_completed!(1, 2)
+        => ResolvedByAcks(all_completed!(2)));
+    test_try_future_resolve!(run_ack_fsaf_run_success:
+        state_with_run_acks([], [success(2)]), first_succeeded_or_all_failed!(1, 2)
+        => ResolvedByAcks(first_succeeded_or_all_failed!(1, 2)));
+    test_try_future_resolve!(run_ack_fsaf_run_failure:
+        state_with_run_acks([], [failure(2)]), first_succeeded_or_all_failed!(1, 2)
+        => Unresolved(first_succeeded_or_all_failed!(1, 2)));
+    test_try_future_resolve!(run_ack_fsaf_all_failed:
+        state_with_run_acks([failure(1)], [failure(2)]), first_succeeded_or_all_failed!(1, 2)
+        => ResolvedByAcks(first_succeeded_or_all_failed!(2)));
+    test_try_future_resolve!(run_ack_asff_run_failure:
+        state_with_run_acks([], [failure(2)]), all_succeeded_or_first_failed!(1, 2)
+        => ResolvedByAcks(all_succeeded_or_first_failed!(1, 2)));
+    test_try_future_resolve!(run_ack_asff_run_success:
+        state_with_run_acks([], [success(2)]), all_succeeded_or_first_failed!(1, 2)
+        => Unresolved(all_succeeded_or_first_failed!(1, 2)));
+    test_try_future_resolve!(run_ack_asff_all_succeeded:
+        state_with_run_acks([success(1)], [success(2)]), all_succeeded_or_first_failed!(1, 2)
+        => ResolvedByAcks(all_succeeded_or_first_failed!(2)));
+    test_try_future_resolve!(run_ack_nested:
+        state_with_run_acks([], [success(3)]),
+        all_completed!(first_completed!(1, 3), first_succeeded_or_all_failed!(2, 3))
+        => ResolvedByAcks(all_completed!(first_completed!(1, 3), first_succeeded_or_all_failed!(2, 3))));
+    test_try_future_resolve!(run_ack_nested_partial:
+        state_with_run_acks([], [success(3)]),
+        all_completed!(first_completed!(1, 3), first_succeeded_or_all_failed!(2, 4))
+        => Unresolved(all_completed!(first_completed!(1, 3), first_succeeded_or_all_failed!(2, 4))));
 
     // ==================== Conversions to protocol future type ====================
 

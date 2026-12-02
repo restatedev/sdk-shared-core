@@ -772,7 +772,7 @@ fn heartbeat_says_what_the_attempt_waits_for() {
             combinator_type: CombinatorType::FirstCompleted as i32,
             ..Default::default()
         }),
-        executing_side_effects: true,
+        not_suspendable: true,
     };
     assert_eq!(
         {

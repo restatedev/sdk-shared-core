@@ -290,6 +290,7 @@ pub type VMResult<T> = Result<T, Error>;
 #[derive(Debug, Copy, Clone, Default)]
 pub enum AwaitingOnPolicy {
     SendAlways,
+    /// This means we don't send it when executing a side effect currently, or when one side effect ack would resolve the awaited future.
     #[default]
     DontSendWhenExecutingRun,
     DontSend,

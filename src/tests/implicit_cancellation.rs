@@ -612,7 +612,7 @@ fn saga_compensation_call_is_not_cancelled() {
                 nested_futures: empty(),
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            executing_side_effects: eq(false)
+            not_suspendable: eq(false)
         })
     );
     // Finally, the output. No SendSignalCommandMessage targeting "unreserve-invocation-id".
