@@ -71,8 +71,6 @@
 //! error path.
 
 pub mod commit;
-#[cfg(any(test, feature = "__fake_runtime"))]
-pub mod fake_runtime;
 mod user_input;
 mod vm;
 

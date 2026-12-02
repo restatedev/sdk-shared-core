@@ -17,9 +17,6 @@ pub(crate) mod invocation_id {
     const UUID_DIGITS: usize = 22;
     pub(crate) const LEN: usize = PREFIX.len() + PARTITION_KEY_DIGITS + UUID_DIGITS;
 
-    #[cfg(any(test, feature = "__fake_runtime"))]
-    const ALPHABET: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
     fn digit(c: u8) -> Option<u128> {
         match c {
             b'0'..=b'9' => Some((c - b'0') as u128),
@@ -60,28 +57,6 @@ pub(crate) mod invocation_id {
         };
         Err(format!("'{id}' is not an invocation id: {why}"))
     }
-
-    #[cfg(any(test, feature = "__fake_runtime"))]
-    fn encode(mut n: u128, width: usize, out: &mut String) {
-        let mut digits = vec![b'0'; width];
-        for slot in digits.iter_mut().rev() {
-            *slot = ALPHABET[(n % 62) as usize];
-            n /= 62;
-        }
-        debug_assert_eq!(n, 0, "the number fits its width");
-        out.push_str(std::str::from_utf8(&digits).expect("ASCII"));
-    }
-
-    /// The id the runtime writes for the invocation of `partition_key` and `uuid`.
-    #[cfg(any(test, feature = "__fake_runtime"))]
-    pub(crate) fn format(partition_key: u64, uuid: u128) -> String {
-        let mut id = String::with_capacity(LEN);
-        id.push_str(PREFIX);
-        // The runtime encodes the big-endian value, and decodes it back (`base62_util.rs`).
-        encode(partition_key.to_be() as u128, PARTITION_KEY_DIGITS, &mut id);
-        encode(uuid.to_be(), UUID_DIGITS, &mut id);
-        id
-    }
 }
 
 /// A scope, of a call's target or of an attach's (`restate_util_string::RestrictedValue`): 1 to
@@ -106,7 +81,7 @@ pub(crate) fn check_scope(scope: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::check_scope;
-    use super::invocation_id::{check, format, LEN};
+    use super::invocation_id::{check, LEN};
 
     #[test]
     fn real_ids_pass() {
@@ -114,25 +89,6 @@ mod tests {
         let id = "inv_1aGuEfH1fC0F1tDaHYyy2FfUD7DhkVvjSl";
         assert_eq!(id.len(), LEN);
         check(id).unwrap();
-    }
-
-    #[test]
-    fn formatted_ids_pass_and_are_distinct() {
-        let ids = [
-            format(0, 0),
-            format(0, 1),
-            format(1, 0),
-            format(u64::MAX, u128::MAX),
-        ];
-        for id in &ids {
-            assert_eq!(id.len(), LEN, "{id}");
-            check(id).unwrap();
-        }
-        assert_eq!(
-            ids.iter().collect::<std::collections::HashSet<_>>().len(),
-            ids.len()
-        );
-        assert_eq!(format(0, 0), "inv_1000000000000000000000000000000000");
     }
 
     #[test]
