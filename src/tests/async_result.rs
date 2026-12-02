@@ -829,6 +829,184 @@ fn awaiting_on_shrinks_across_calls() {
     assert_eq!(output.next(), None);
 }
 
+/// all_completed(run, awakeable), with the run proposed and waiting for its ack.
+/// With SendAlways, AwaitingOn is not_suspendable only once the future can be resolved by the run ack alone.
+#[test]
+fn awaiting_on_not_suspendable_when_resolvable_by_run_acks() {
+    let mut output = VMTestCase::with_vm_options(VMOptions {
+        // DontSendWhenExecutingRun wouldn't send AwaitingOn at all when resolvable by run acks
+        awaiting_on_policy: AwaitingOnPolicy::SendAlways,
+        ..VMOptions::default()
+    })
+    .input(StartMessage {
+        id: Bytes::from_static(b"123"),
+        debug_id: "123".to_string(),
+        known_entries: 1,
+        ..Default::default()
+    })
+    .input(input_entry_message(b"my-data"))
+    .run_without_closing_input(|vm, encoder| {
+        vm.sys_input().unwrap();
+
+        let run = vm.sys_run("my-side-effect".to_owned()).unwrap().handle; // completion 1
+        let awk = vm.sys_awakeable().unwrap().handle; // signal 17
+
+        let fut = || all_completed!(run, awk);
+
+        assert_eq!(vm.do_await(fut()).unwrap(), AwaitResponse::ExecuteRun(run));
+        vm.propose_run_completion(
+            run,
+            RunExitResult::Success(Bytes::from_static(b"result")),
+            RetryPolicy::default(),
+        )
+        .unwrap();
+
+        // Run waiting for the ack, awakeable pending
+        assert_eq!(
+            vm.do_await(fut()).unwrap(),
+            AwaitResponse::WaitingExternalProgress {
+                waiting_input: true,
+                waiting_run_proposal: false
+            }
+        );
+
+        // Awakeable arrives, only the run waiting for the ack is left
+        vm.notify_input(encoder.encode(&signal_notification(17, b"v1")));
+        assert_eq!(
+            vm.do_await(fut()).unwrap(),
+            AwaitResponse::WaitingExternalProgress {
+                waiting_input: true,
+                waiting_run_proposal: false
+            }
+        );
+
+        // Ack arrives → completed
+        vm.notify_input(encoder.encode(&ProposeRunCompletionAckMessage { completion_id: 1 }));
+        assert_eq!(vm.do_await(fut()).unwrap(), AwaitResponse::AnyCompleted);
+    });
+
+    output.next_decoded::<RunCommandMessage>().unwrap();
+    output
+        .next_decoded::<ProposeRunCompletionMessage>()
+        .unwrap();
+
+    // First AwaitingOn: run and awakeable, the run ack alone can't resolve the future → suspendable
+    assert_that!(
+        output.next_decoded::<AwaitingOnMessage>().unwrap(),
+        pat!(AwaitingOnMessage {
+            awaiting_on: some(pat!(Future {
+                waiting_signals: eq(vec![1]),
+                nested_futures: elements_are![pat!(Future {
+                    waiting_completions: eq(vec![1]),
+                    waiting_signals: eq(vec![17]),
+                    combinator_type: eq(CombinatorType::AllCompleted as i32)
+                })],
+                combinator_type: eq(CombinatorType::FirstCompleted as i32)
+            })),
+            not_suspendable: eq(false)
+        })
+    );
+
+    // Second AwaitingOn: only the run waiting for the ack → not suspendable
+    assert_that!(
+        output.next_decoded::<AwaitingOnMessage>().unwrap(),
+        pat!(AwaitingOnMessage {
+            awaiting_on: some(pat!(Future {
+                waiting_signals: eq(vec![1]),
+                nested_futures: elements_are![pat!(Future {
+                    waiting_completions: eq(vec![1]),
+                    waiting_signals: empty(),
+                    combinator_type: eq(CombinatorType::AllCompleted as i32)
+                })],
+                combinator_type: eq(CombinatorType::FirstCompleted as i32)
+            })),
+            not_suspendable: eq(true)
+        })
+    );
+    assert_eq!(output.next(), None);
+}
+
+/// all_completed(run, awakeable), with the run proposed and waiting for its ack.
+/// With the default policy, AwaitingOn is not sent once the future can be resolved by the run ack alone.
+#[test]
+fn awaiting_on_not_sent_when_resolvable_by_run_acks_with_default_policy() {
+    let mut output = VMTestCase::with_vm_options(VMOptions {
+        awaiting_on_policy: AwaitingOnPolicy::DontSendWhenExecutingRun,
+        ..VMOptions::default()
+    })
+    .input(StartMessage {
+        id: Bytes::from_static(b"123"),
+        debug_id: "123".to_string(),
+        known_entries: 1,
+        ..Default::default()
+    })
+    .input(input_entry_message(b"my-data"))
+    .run_without_closing_input(|vm, encoder| {
+        vm.sys_input().unwrap();
+
+        let run = vm.sys_run("my-side-effect".to_owned()).unwrap().handle; // completion 1
+        let awk = vm.sys_awakeable().unwrap().handle; // signal 17
+
+        let fut = || all_completed!(run, awk);
+
+        assert_eq!(vm.do_await(fut()).unwrap(), AwaitResponse::ExecuteRun(run));
+        vm.propose_run_completion(
+            run,
+            RunExitResult::Success(Bytes::from_static(b"result")),
+            RetryPolicy::default(),
+        )
+        .unwrap();
+
+        // Run waiting for the ack, awakeable pending
+        assert_eq!(
+            vm.do_await(fut()).unwrap(),
+            AwaitResponse::WaitingExternalProgress {
+                waiting_input: true,
+                waiting_run_proposal: false
+            }
+        );
+
+        // Awakeable arrives, only the run waiting for the ack is left
+        vm.notify_input(encoder.encode(&signal_notification(17, b"v1")));
+        assert_eq!(
+            vm.do_await(fut()).unwrap(),
+            AwaitResponse::WaitingExternalProgress {
+                waiting_input: true,
+                waiting_run_proposal: false
+            }
+        );
+
+        // Ack arrives → completed
+        vm.notify_input(encoder.encode(&ProposeRunCompletionAckMessage { completion_id: 1 }));
+        assert_eq!(vm.do_await(fut()).unwrap(), AwaitResponse::AnyCompleted);
+    });
+
+    output.next_decoded::<RunCommandMessage>().unwrap();
+    output
+        .next_decoded::<ProposeRunCompletionMessage>()
+        .unwrap();
+
+    // First AwaitingOn: run and awakeable, the run ack alone can't resolve the future → suspendable
+    assert_that!(
+        output.next_decoded::<AwaitingOnMessage>().unwrap(),
+        pat!(AwaitingOnMessage {
+            awaiting_on: some(pat!(Future {
+                waiting_signals: eq(vec![1]),
+                nested_futures: elements_are![pat!(Future {
+                    waiting_completions: eq(vec![1]),
+                    waiting_signals: eq(vec![17]),
+                    combinator_type: eq(CombinatorType::AllCompleted as i32)
+                })],
+                combinator_type: eq(CombinatorType::FirstCompleted as i32)
+            })),
+            not_suspendable: eq(false)
+        })
+    );
+
+    // No second AwaitingOn: only the run waiting for the ack is left
+    assert_eq!(output.next(), None);
+}
+
 mod reverse_await_order {
     use super::*;
 

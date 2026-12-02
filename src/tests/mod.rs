@@ -27,6 +27,13 @@ use googletest::prelude::*;
 use test_log::test;
 
 #[macro_export]
+macro_rules! single {
+    ($child:expr) => {
+        UnresolvedFuture::from($child)
+    };
+}
+
+#[macro_export]
 macro_rules! first_completed {
     ($($child:expr),+ $(,)?) => {
         UnresolvedFuture::FirstCompleted(vec![$(Into::<UnresolvedFuture>::into($child)),+])

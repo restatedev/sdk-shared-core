@@ -81,19 +81,7 @@ fn enter_then_propose_completion_then_suspend() {
             )),
         })
     );
-    assert_that!(
-        output.next_decoded::<AwaitingOnMessage>().unwrap(),
-        pat!(AwaitingOnMessage {
-            awaiting_on: some(pat!(messages::Future {
-                waiting_completions: eq(vec![1]),
-                waiting_signals: eq(vec![1]),
-                waiting_named_signals: empty(),
-                nested_futures: empty(),
-                combinator_type: eq(messages::CombinatorType::FirstCompleted as i32)
-            })),
-            not_suspendable: eq(false)
-        })
-    );
+    // No AwaitingOnMessage: the awaited future is resolved by the run completion ack
     assert_that!(
         output.next_decoded::<SuspensionMessage>().unwrap(),
         suspended_waiting_completion(1)
@@ -723,22 +711,112 @@ mod v7_with_ack {
                 )),
             }
         );
+        // No AwaitingOnMessage: the awaited future is resolved by the run completion ack
+        assert_that!(
+            output.next_decoded::<OutputCommandMessage>().unwrap(),
+            is_output_with_success(b"result")
+        );
+        output.next_decoded::<EndMessage>().unwrap();
+        assert_eq!(output.next(), None);
+    }
+
+    fn await_run_waiting_ack_together_with_sleep(policy: AwaitingOnPolicy) -> OutputIterator {
+        let mut output = VMTestCase::with_vm_options(VMOptions {
+            awaiting_on_policy: policy,
+            ..VMOptions::default()
+        })
+        .input(StartMessage {
+            id: Bytes::from_static(b"123"),
+            debug_id: "123".to_string(),
+            known_entries: 1,
+            partial_state: false,
+            ..Default::default()
+        })
+        .input(input_entry_message(b"my-data"))
+        .run_without_closing_input(|vm, _| {
+            vm.sys_input().unwrap();
+
+            let RunHandle { handle, .. } = vm.sys_run("my-side-effect".to_owned()).unwrap();
+            assert_eq!(
+                vm.do_await(UnresolvedFuture::Single(handle)).unwrap(),
+                AwaitResponse::ExecuteRun(handle)
+            );
+            vm.propose_run_completion(
+                handle,
+                RunExitResult::Success(Bytes::from_static(b"result")),
+                RetryPolicy::default(),
+            )
+            .unwrap();
+
+            let sleep_handle = vm
+                .sys_sleep(String::default(), Duration::from_secs(1), None)
+                .unwrap();
+
+            // Promise.all(run, sleep): the run ack alone can't resolve it
+            assert_eq!(
+                vm.do_await(UnresolvedFuture::AllSucceededOrFirstFailed(vec![
+                    UnresolvedFuture::Single(handle),
+                    UnresolvedFuture::Single(sleep_handle),
+                ]))
+                .unwrap(),
+                AwaitResponse::WaitingExternalProgress {
+                    waiting_input: true,
+                    waiting_run_proposal: false
+                }
+            );
+            // Promise.race(run, sleep): the run ack resolves it
+            assert_eq!(
+                vm.do_await(UnresolvedFuture::FirstCompleted(vec![
+                    UnresolvedFuture::Single(handle),
+                    UnresolvedFuture::Single(sleep_handle),
+                ]))
+                .unwrap(),
+                AwaitResponse::WaitingExternalProgress {
+                    waiting_input: true,
+                    waiting_run_proposal: false
+                }
+            );
+        });
+
+        output.next_decoded::<RunCommandMessage>().unwrap();
+        output
+            .next_decoded::<ProposeRunCompletionMessage>()
+            .unwrap();
+        output.next_decoded::<SleepCommandMessage>().unwrap();
+        output
+    }
+
+    #[test]
+    fn awaiting_on_not_sent_when_resolvable_by_run_ack() {
+        let mut output =
+            await_run_waiting_ack_together_with_sleep(AwaitingOnPolicy::DontSendWhenExecutingRun);
+
+        // Only the Promise.all await sends AwaitingOnMessage
         assert_that!(
             output.next_decoded::<AwaitingOnMessage>().unwrap(),
             pat!(AwaitingOnMessage {
                 awaiting_on: some(pat!(messages::Future {
-                    waiting_completions: eq(vec![1]),
+                    nested_futures: elements_are![pat!(messages::Future {
+                        waiting_completions: unordered_elements_are![eq(1), eq(2)],
+                        combinator_type: eq(
+                            messages::CombinatorType::AllSucceededOrFirstFailed as i32
+                        )
+                    })],
                     waiting_signals: eq(vec![1]),
                     combinator_type: eq(messages::CombinatorType::FirstCompleted as i32)
                 })),
                 not_suspendable: eq(false)
             })
         );
-        assert_that!(
-            output.next_decoded::<OutputCommandMessage>().unwrap(),
-            is_output_with_success(b"result")
-        );
-        output.next_decoded::<EndMessage>().unwrap();
+        assert_eq!(output.next(), None);
+    }
+
+    #[test]
+    fn awaiting_on_sent_always_when_resolvable_by_run_ack() {
+        let mut output = await_run_waiting_ack_together_with_sleep(AwaitingOnPolicy::SendAlways);
+
+        output.next_decoded::<AwaitingOnMessage>().unwrap();
+        output.next_decoded::<AwaitingOnMessage>().unwrap();
         assert_eq!(output.next(), None);
     }
 
