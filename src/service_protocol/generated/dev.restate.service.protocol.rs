@@ -189,9 +189,10 @@ pub struct AwaitingOnMessage {
     /// Describes the await point.
     #[prost(message, optional, tag = "1")]
     pub awaiting_on: ::core::option::Option<Future>,
-    /// True if any of the notifications the SDK is awaiting on are side effects the SDK is currently executing.
+    /// This is set true by the SDK if useful work was detected, and we dont want to be suspended.
+    /// The server treats this as a hint.
     #[prost(bool, tag = "2")]
-    pub executing_side_effects: bool,
+    pub not_suspendable: bool,
 }
 ///
 /// This message will only ever be sent as response to ProposeRunCompletionMessage, and will be sent only in the PROCESSING phase of the protocol, never during REPLAY.

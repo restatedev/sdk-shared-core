@@ -235,8 +235,9 @@ message ProposeRunCompletionMessage {
 message AwaitingOnMessage {
   // Describes the await point.
   Future awaiting_on = 1;
-  // True if any of the notifications the SDK is awaiting on are side effects the SDK is currently executing.
-  bool executing_side_effects = 2;
+  // This is set true by the SDK if useful work was detected, and we dont want to be suspended.
+  // The server treats this as a hint.
+  bool not_suspendable = 2;
 }
 
 // Type: 0x0000 + 7
