@@ -6,6 +6,9 @@ description = "SDK Shared core"
 license = "MIT"
 repository = "https://github.com/restatedev/sdk-shared-core"
 
+[workspace]
+members = [".", "wireshark-dissector"]
+
 [features]
 default = []
 request_identity = ["dep:jsonwebtoken", "dep:bs58"]
@@ -76,6 +79,10 @@ sql = [
 # stability): the state's in-memory stores, fault injection and latency
 # simulator, which tests always have.
 __bench = ["sql"]
+# Internal (hence the `_`: no API stability): makes the `service_protocol`
+# module public, for tools such as the Wireshark dissector in
+# `wireshark-dissector`.
+_protocol = []
 # Checkpoints' packs in an object store, L1 (`src/state/l1.rs`):
 # `state::ObjectStoreL1` names one from a URL (`from_url`) or the environment
 # (`from_env`, `RESTATE_SQL_OBJECT_STORE`), and gives each database its own
