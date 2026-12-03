@@ -337,23 +337,6 @@ pub enum JournalMismatchRetryBehavior {
     FollowRetryPolicy,
 }
 
-/// What a retried or resumed invocation does with the journal of its earlier attempts.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum JournalReplay {
-    /// Replay it: commands return their recorded results, and must match them.
-    #[default]
-    Enabled,
-    /// Skip it: the handler runs again from the start and every command executes anew,
-    /// reading current state. Effects of earlier attempts may repeat (at least once), and
-    /// awakeables are unsupported.
-    Disabled {
-        /// Fail the runs an earlier attempt left without a completion (the attempt ended while
-        /// running them), with code 500, as the attempt skips the journal: tooling then shows
-        /// them ended rather than pending for ever. Their failure is never read.
-        fail_interrupted_runs: bool,
-    },
-}
-
 /// How repeated deliveries of the same signal are handed out to handles.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SignalDelivery {
@@ -371,7 +354,6 @@ pub struct VMOptions {
     pub non_determinism_checks: NonDeterministicChecksOption,
     pub awaiting_on_policy: AwaitingOnPolicy,
     pub journal_mismatch_retry_behavior: JournalMismatchRetryBehavior,
-    pub journal_replay: JournalReplay,
     pub signal_delivery: SignalDelivery,
 }
 
@@ -385,7 +367,6 @@ impl Default for VMOptions {
             non_determinism_checks: Default::default(),
             awaiting_on_policy: Default::default(),
             journal_mismatch_retry_behavior: Default::default(),
-            journal_replay: Default::default(),
             signal_delivery: Default::default(),
         }
     }

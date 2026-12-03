@@ -17,7 +17,7 @@ use crate::vm::run_state::RunState;
 use crate::vm::transitions::*;
 use crate::{
     AttachInvocationTarget, AwaitResponse, AwakeableHandle, CallHandle, CommandRelationship,
-    EphemeralCompletionId, Error, Header, ImplicitCancellationOption, Input, JournalReplay,
+    EphemeralCompletionId, Error, Header, ImplicitCancellationOption, Input,
     NonDeterministicChecksOption, NonEmptyValue, NotificationHandle, PayloadOptions, ResponseHead,
     RetryPolicy, RunExitResult, RunHandle, SendHandle, Target, TerminalFailure, UnresolvedFuture,
     VMOptions, VMResult, Value, CANCEL_NOTIFICATION_HANDLE,
@@ -285,7 +285,6 @@ impl super::VM for CoreVM {
             NonDeterministicChecksOption::PayloadChecksDisabled
         );
         let awaiting_on_policy = options.awaiting_on_policy;
-        let journal_replay = options.journal_replay;
         let signal_delivery = options.signal_delivery;
 
         Ok(Self {
@@ -299,7 +298,6 @@ impl super::VM for CoreVM {
                 non_deterministic_checks_ignore_payload_equality,
                 negotiated_protocol_version: version,
                 awaiting_on_policy,
-                journal_replay,
                 signal_delivery,
             },
             last_transition: Ok(State::WaitingStart),
@@ -1000,15 +998,6 @@ impl super::VM for CoreVM {
     )]
     fn sys_awakeable(&mut self) -> VMResult<AwakeableHandle> {
         invocation_debug_logs!(self, "Executing 'Create awakeable'");
-        if matches!(self.options.journal_replay, JournalReplay::Disabled { .. }) {
-            // Signal ids of skipped attempts are unknown, so a new one could collide.
-            self.do_transition(HitError(Error::new(
-                errors::codes::UNSUPPORTED_FEATURE,
-                "awakeables need journal replay",
-            )))?;
-            unreachable!();
-        }
-
         let signal_id = self.context.journal.next_signal_notification_id();
 
         let handle = self.do_transition(CreateSignalHandle(
