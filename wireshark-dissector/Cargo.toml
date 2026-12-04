@@ -13,6 +13,8 @@ crate-type = ["cdylib"]
 restate-sdk-shared-core = { path = "..", features = ["_protocol"] }
 
 bytes = "1.10"
+pastey = "0.2"
+prost = "0.14"
 thiserror = "2.0"
 # Lua: pick the feature matching the Lua version of your Wireshark build (see README.md)
 mlua = { version = "0.12.1", features = ["module", "macros", "lua55"] }

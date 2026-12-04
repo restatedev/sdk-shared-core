@@ -1,6 +1,9 @@
 # Service Protocol Wireshark Dissector
 
-A Wireshark dissector for the Restate Service Protocol (`application/vnd.restate.invocation.v*` HTTP bodies).
+A Wireshark dissector for the Restate Service Protocol. It registers two Wireshark protocols:
+
+* `restate_service_protocol`: the durable execution protocol (`application/vnd.restate.invocation.v1` to `v8` HTTP bodies).
+* `restate_explicit_recovery`: the explicit recovery protocol of session objects (`application/vnd.restate.invocation.explicitrecovery.v1`).
 
 It is made of two pieces:
 
@@ -44,6 +47,20 @@ The body is shown as a tree, one item per line of its pretty printed debug repre
 * `restate_service_protocol.requested_ack`
 * `restate_service_protocol.length`
 * `restate_service_protocol.message`, e.g. `restate_service_protocol.message contains "my-key"`
+
+### Explicit recovery protocol
+
+Messages show up under "Restate Explicit Recovery Protocol", one subtree per message, with its type, direction, length and body (as a tree, like above), plus fields you can filter on:
+
+* `restate_explicit_recovery.message_type`, `restate_explicit_recovery.direction`, `restate_explicit_recovery.message`
+* `restate_explicit_recovery.result_id`, `restate_explicit_recovery.action_name`
+* `restate_explicit_recovery.start.debug_id`, `.start.attempt`, `.start.next_result_id`, `.start.cancelled`, `.start.state_entries`
+* `restate_explicit_recovery.shutdown.processed_notifications`
+* `restate_explicit_recovery.error.code`, `.error.message`, `.error.related_result_id`
+* `restate_explicit_recovery.call.target` (`service/handler` or `service/key/handler`), `.call.invocation_id_result_id`
+* `restate_explicit_recovery.signal`
+
+For example `restate_explicit_recovery.result_id == 7`, `restate_explicit_recovery.start.attempt > 1` or `restate_explicit_recovery.call.target == "Greeter/greet"`. Frames that can't be decoded are flagged as malformed (`restate_explicit_recovery.decode_error`) instead of failing the whole packet.
 
 ## Limitations
 

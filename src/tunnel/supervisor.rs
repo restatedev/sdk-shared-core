@@ -793,7 +793,10 @@ fn install_identity_crypto_provider() {
 }
 
 fn build_tls_connector() -> Result<TlsConnector, String> {
+    // rustls deprecates ring's provider for its lack of post-quantum key exchange; it is still
+    // the one the `rust_crypto` feature asks for (no C toolchain needed).
     #[cfg(feature = "rust_crypto")]
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
 
     #[cfg(all(not(feature = "rust_crypto"), feature = "aws_lc_rs"))]

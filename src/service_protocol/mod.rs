@@ -9,7 +9,8 @@
 // by the Apache License, Version 2.0.
 
 mod encoding;
-mod header;
+pub mod explicit_recovery;
+pub(crate) mod header;
 pub mod messages;
 mod version;
 

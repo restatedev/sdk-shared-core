@@ -13,12 +13,14 @@ use mlua::prelude::*;
 use mlua::{Table, Value};
 use restate_sdk_shared_core::service_protocol::{Decoder, MessageType, Version};
 
+mod explicit_recovery;
+
 /// Wireshark truncates tree item labels at ~240 chars, keep lines below that.
 const MAX_LINE_LEN: usize = 200;
 /// Indentation step of `{:#?}`.
 const DEBUG_INDENT: usize = 4;
 /// Every message starts with a 64 bit header.
-const HEADER_LEN: usize = 8;
+pub(crate) const HEADER_LEN: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 #[error("unexpected lua value received")]
@@ -30,6 +32,13 @@ macro_rules! set_table_values {
     };
 }
 
+fn lua_bytes(buf_lua: Value) -> LuaResult<Bytes> {
+    match buf_lua {
+        Value::String(s) => Ok(Bytes::from(s.as_bytes().to_vec())),
+        _ => Err(LuaError::external(UnexpectedLuaValue)),
+    }
+}
+
 fn decode_packages(lua: &Lua, buf_lua: Value) -> LuaResult<Table> {
     let result_messages = lua.create_table()?;
 
@@ -38,12 +47,7 @@ fn decode_packages(lua: &Lua, buf_lua: Value) -> LuaResult<Table> {
     // https://ask.wireshark.org/question/11650/lua-wireshark-dissector-combine-data-from-2-udp-packets
     let mut dec = Decoder::new(Version::maximum_supported_version());
 
-    // Convert the buffer and push it to the decoder
-    let buf = match buf_lua {
-        Value::String(s) => Bytes::from(s.as_bytes().to_vec()),
-        _ => return Err(LuaError::external(UnexpectedLuaValue)),
-    };
-    dec.push(buf);
+    dec.push(lua_bytes(buf_lua)?);
 
     let mut offset = 0;
     while let Some(message) = dec.consume_next().map_err(LuaError::external)? {
@@ -72,7 +76,7 @@ fn decode_packages(lua: &Lua, buf_lua: Value) -> LuaResult<Table> {
 
 /// Splits the `{:#?}` output into `{ depth, text }` lines, so the Lua script can render it as a
 /// tree. Lines closing a struct/list are dropped, too long lines are split in chunks.
-fn message_lines(lua: &Lua, debug: &str) -> LuaResult<Table> {
+pub(crate) fn message_lines(lua: &Lua, debug: &str) -> LuaResult<Table> {
     let lines = lua.create_table()?;
     for line in debug.lines() {
         let text = line.trim_start();
@@ -115,5 +119,11 @@ fn format_message_type(msg_type: MessageType) -> String {
 fn restate_service_protocol_decoder(lua: &Lua) -> LuaResult<LuaTable> {
     let exports = lua.create_table()?;
     exports.set("decode_packages", lua.create_function(decode_packages)?)?;
+    exports.set(
+        "decode_explicit_recovery_packages",
+        lua.create_function(|lua, buf_lua: Value| {
+            explicit_recovery::decode_packages(lua, lua_bytes(buf_lua)?)
+        })?,
+    )?;
     Ok(exports)
 }
