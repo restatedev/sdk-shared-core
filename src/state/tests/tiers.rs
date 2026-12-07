@@ -305,6 +305,42 @@ fn l1_packs_are_collected_after_shrinking_back_to_l0() -> Result<()> {
     })
 }
 
+/// Plain L0 checkpoints of a promoted database whose L1 packs are still live do
+/// not issue billed S3 LIST requests once the promotion has left `previous`.
+#[test]
+fn plain_l0_checkpoints_of_a_promoted_state_do_not_list_s3() -> Result<()> {
+    futures::executor::block_on(async {
+        let (store, s3) = (Arc::new(MemoryKv::default()), MemoryBlobs::default());
+        let state = State::open(store.clone())
+            .checkpoints(Arc::new(s3.clone()))
+            .options(options())
+            .await?;
+        // Promote to L1 (frames 0..8 live in L1).
+        write(&state, 0..32, 0).await?;
+        let promoted = write(&state, 32..33, 0).await?;
+        assert!(promoted.checkpoint.is_some_and(|c| c.promoted));
+
+        // First L0 checkpoint: `head.previous` is still the L1 promotion, so
+        // `Tiered::collect_garbage` lists S3 once for that window.
+        let c1 = write(&state, 33..34, 1).await?;
+        assert!(c1.checkpoint.is_some_and(|c| !c.promoted));
+
+        // Subsequent plain L0 checkpoints keep referencing the L1 pack without
+        // dropping any L1 pack, so S3 must not be listed again.
+        let lists_after_c1 = s3.lists();
+        for seed in 2..6 {
+            let r = write(&state, 33..34, seed).await?;
+            assert!(r.checkpoint.is_some_and(|c| !c.promoted));
+        }
+        assert_eq!(
+            s3.lists(),
+            lists_after_c1,
+            "plain L0 checkpoints on a promoted DB must not list S3"
+        );
+        Ok(())
+    })
+}
+
 /// A stale state whose flush will be refused because another state already
 /// flushed does not upload a wasted checkpoint or poison shared backoff.
 #[test]

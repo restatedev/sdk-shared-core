@@ -806,36 +806,24 @@ impl Mutation {
             shared.backoff(Backoff::succeeded);
         }
         report.checkpoint_failed = failed;
-        let dropped_previous = snapshot.head().previous;
-        let prev_had_l1 = snapshot
-            .durable
-            .manifest
-            .packs()
-            .into_iter()
-            .any(|pack| pack.tier == format::Tier::L1);
-        let now_has_l1 = after
-            .durable
-            .manifest
-            .packs()
-            .into_iter()
-            .any(|pack| pack.tier == format::Tier::L1);
-        *shared.snapshot.lock().unwrap() = Arc::new(after);
+        let after = Arc::new(after);
+        *shared.snapshot.lock().unwrap() = after.clone();
         running.done = true;
         if let Some(checkpoint) = &mut report.checkpoint {
-            let dropped_l1 = dropped_previous.is_some_and(|c| c.pack.tier == format::Tier::L1);
+            let dropped_l1 = (snapshot.durable.manifest.sizes.keys()).any(|pack| {
+                pack.tier == format::Tier::L1 && !after.durable.manifest.sizes.contains_key(pack)
+            });
             let pending_l1 = shared.l1_gc_pending.load(Ordering::SeqCst);
-            let scan_l1 = dropped_l1 || prev_had_l1 || now_has_l1 || pending_l1;
-            let next_pending = prev_had_l1 && !now_has_l1;
-            if next_pending {
+            if dropped_l1 {
                 shared.l1_gc_pending.store(true, Ordering::SeqCst);
                 if let Some(cache) = &shared.cache {
                     cache.set_l1_gc_pending(true);
                 }
             }
-            match shared.collect_garbage(scan_l1).await {
+            match shared.collect_garbage(pending_l1).await {
                 Ok(deleted) => {
                     checkpoint.deleted = deleted;
-                    if pending_l1 && !next_pending {
+                    if pending_l1 && !dropped_l1 {
                         shared.l1_gc_pending.store(false, Ordering::SeqCst);
                         if let Some(cache) = &shared.cache {
                             cache.set_l1_gc_pending(false);

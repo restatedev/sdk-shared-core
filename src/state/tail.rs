@@ -218,10 +218,11 @@ impl Tiered {
     /// of checkpoints older than its previous one: see the module
     /// documentation. How many packs.
     ///
-    /// L1's packs change only at a promotion, so S3 is listed (a request
-    /// billed) only when the head's checkpoint or the previous one is in L1,
-    /// or with `all`: a checkpoint into L0 lists Restate alone. What L0's
-    /// checkpoints leave dead in L1 waits for the next promotion.
+    /// L1's packs change only at a promotion or when a checkpoint stops
+    /// referencing an L1 pack, so S3 is listed (a request billed) only when
+    /// the head's checkpoint or the previous one is in L1, or with `all` (a
+    /// pending sweep scheduled after a checkpoint dropped an L1 pack): a plain
+    /// checkpoint into L0 lists Restate alone.
     pub(super) async fn collect_garbage(&self, head: &Head, all: bool) -> io::Result<usize> {
         let Some(previous) = head.previous else {
             return Ok(0);
