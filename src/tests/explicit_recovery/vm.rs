@@ -1450,3 +1450,180 @@ fn clear_all_makes_a_partial_scope_whole_and_aborted_ids_are_skipped() {
     assert_eq!(output.next::<FlushActionMessage>().result_id, 4);
     assert!(output.is_over());
 }
+
+#[test]
+fn post_end_calls_do_not_poison_closed_state() {
+    let mut vm = running(start_message(1));
+    vm.end(NonEmptyValue::Success(Bytes::from_static(b"done")))
+        .unwrap();
+    assert_eq!(vm.state(), AttemptState::Closed);
+
+    // notify_error after end() is a no-op
+    vm.notify_error(Error::internal("late error"));
+    // Stray action returns ClosedError but does not poison State::Closed
+    assert_eq!(vm.heartbeat().unwrap_err().code(), codes::CLOSED.code());
+    // Trailing malformed bytes after end() are ignored
+    vm.notify_input(Bytes::from_static(&[0x04, 0x00, 0, 0, 0, 0, 0, 0]));
+
+    // take_next_notification still reports Ok(None), not Err(...)
+    assert_eq!(vm.take_next_notification().unwrap(), None);
+    vm.notify_input_closed();
+    assert!(vm.should_close_output());
+
+    let mut output = Output::of(&mut vm);
+    output.next::<EndMessage>();
+    assert!(output.is_over());
+}
+
+#[test]
+fn premature_notification_for_unsent_atomic_group_is_a_violation() {
+    let mut vm = running(start_message(1));
+    vm.atomic_group_start().unwrap();
+    let _send = vm
+        .cmd_send(target(), Bytes::new(), None, Default::default())
+        .unwrap();
+    // Group has not been ended/sent yet: result_id 1 must not be accepted
+    notify(&mut vm, result(1, invocation_id("inv_premature")));
+    assert_violation(&mut vm);
+}
+
+#[test]
+fn truncated_input_on_eof_is_a_protocol_violation() {
+    // Truncated header (4 of 8 bytes)
+    let mut vm = running(start_message(1));
+    vm.notify_input(Bytes::from_static(&[0x80, 0x00, 0, 0]));
+    vm.notify_input_closed();
+    assert_violation(&mut vm);
+
+    // Complete 8-byte header announcing 4-byte payload, but 0 payload bytes before EOF
+    let mut vm = running(start_message(1));
+    vm.notify_input(Bytes::from_static(&[0x80, 0x00, 0, 0, 0, 0, 0, 4]));
+    vm.notify_input_closed();
+    assert_violation(&mut vm);
+
+    // Complete 8-byte header + partial payload (2 of 4 bytes) before EOF
+    let mut vm = running(start_message(1));
+    vm.notify_input(Bytes::from_static(&[0x80, 0x00, 0, 0, 0, 0, 0, 4, 1, 2]));
+    vm.notify_input_closed();
+    assert_violation(&mut vm);
+}
+
+#[test]
+fn waiting_start_misuse_is_internal_and_non_utf8_state_keys_are_violations() {
+    // SDK action before StartMessage is 500 INTERNAL, not 571 PROTOCOL_VIOLATION
+    let mut vm = new_vm();
+    let err = vm.cmd_flush(Default::default()).unwrap_err();
+    assert_eq!(err.code(), codes::INTERNAL.code());
+
+    // Non-UTF-8 key in StartMessage.state_map is 571 PROTOCOL_VIOLATION
+    let mut vm = new_vm();
+    notify(
+        &mut vm,
+        StartMessage {
+            state_map: vec![StateEntry {
+                scope: messages::StateScope::Object as i32,
+                key: Bytes::from_static(&[0xff, 0xfe]),
+                value: None,
+            }],
+            ..start_message(1)
+        },
+    );
+    assert_violation(&mut vm);
+
+    // Non-UTF-8 key in Result::StateKeys is 571 PROTOCOL_VIOLATION
+    let mut vm = running(start_message(1));
+    vm.cmd_state_get_keys(StateScope::Object, Default::default())
+        .unwrap();
+    notify(
+        &mut vm,
+        result(
+            1,
+            result_notification_message::Result::StateKeys(messages::StateKeys {
+                keys: vec![Bytes::from_static(&[0xff, 0xfe])],
+            }),
+        ),
+    );
+    assert_violation(&mut vm);
+}
+
+#[test]
+fn validation_checks_empty_attach_idempotency_key_invoke_time_order_and_cache_hit_spans() {
+    let mut vm = running(start_message(1));
+    assert_that!(
+        vm.cmd_attach_invocation(
+            AttachInvocationTarget::IdempotencyId {
+                service_name: "Svc".to_owned(),
+                service_key: None,
+                handler_name: "h".to_owned(),
+                idempotency_key: String::new(),
+                scope: None,
+            },
+            Default::default()
+        ),
+        err(is_invalid_input())
+    );
+    assert_eq!(vm.state(), AttemptState::Running);
+
+    // Out-of-bounds invoke_at on a shut-down VM reports shut down, not OutOfBoundsDuration
+    let mut vm = running(start_message(1));
+    vm.notify_input_closed();
+    assert_that!(
+        vm.cmd_send(
+            target(),
+            Bytes::new(),
+            Some(std::time::Duration::MAX),
+            Default::default()
+        ),
+        err(is_shut_down())
+    );
+
+    // Unknown parent_span fails even on a local state cache hit
+    let unknown = crate::explicit_recovery::SpanId::try_from(42).unwrap();
+    let mut vm = running(StartMessage {
+        is_object_scope_partial_state: false,
+        ..start_message(1)
+    });
+    assert_eq!(
+        vm.cmd_state_get(
+            StateScope::Object,
+            "missing".to_owned(),
+            ActionOptions::default().inside(unknown)
+        )
+        .unwrap_err()
+        .code(),
+        codes::INTERNAL.code()
+    );
+
+    let mut vm = running(StartMessage {
+        is_object_scope_partial_state: false,
+        ..start_message(1)
+    });
+    assert_eq!(
+        vm.cmd_state_get_keys(StateScope::Object, ActionOptions::default().inside(unknown))
+            .unwrap_err()
+            .code(),
+        codes::INTERNAL.code()
+    );
+}
+
+#[test]
+fn failure_code_overflow_and_non_retry_error_delay() {
+    let tf: crate::TerminalFailure = messages::Failure {
+        code: u32::from(u16::MAX) + 1,
+        message: "overflow".to_owned(),
+        metadata: vec![],
+    }
+    .into();
+    assert_eq!(tf.code, codes::INTERNAL.code());
+
+    let mut err =
+        Error::internal("paused").with_next_retry_delay_override(std::time::Duration::from_secs(5));
+    err.behavior = crate::service_protocol::messages::ErrorBehavior::Pause;
+    let msg = ErrorMessage::from(&err);
+    assert_eq!(msg.next_retry_delay, None);
+
+    let err_retry =
+        Error::internal("retry").with_next_retry_delay_override(std::time::Duration::from_secs(5));
+    let msg_retry = ErrorMessage::from(&err_retry);
+    assert_eq!(msg_retry.next_retry_delay, Some(5000));
+}

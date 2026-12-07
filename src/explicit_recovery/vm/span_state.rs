@@ -12,7 +12,7 @@ pub(crate) enum SpanOp {
 #[derive(Debug, Default)]
 pub(crate) struct SpanState {
     open: HashSet<NonZero<u32>>,
-    started: HashSet<NonZero<u32>>,
+    max_started: u32,
 }
 
 impl SpanState {
@@ -20,7 +20,7 @@ impl SpanState {
         match op {
             SpanOp::Start(id) => {
                 self.open.insert(id);
-                self.started.insert(id);
+                self.max_started = self.max_started.max(id.get());
             }
             SpanOp::End(id) => {
                 self.open.remove(&id);
@@ -30,7 +30,7 @@ impl SpanState {
 
     /// Whether this attempt started the span, open or ended: it can be a parent.
     pub(crate) fn is_started(&self, id: NonZero<u32>) -> bool {
-        self.started.contains(&id)
+        id.get() <= self.max_started
     }
 
     pub(crate) fn is_open(&self, id: NonZero<u32>) -> bool {

@@ -70,9 +70,10 @@ impl CoreExplicitRecoveryVM {
                     Err(e) => {
                         tracing::debug!("Failed with error {e}");
 
-                        self.last_transition = Err(e.clone());
-
-                        if !was_closed {
+                        if was_closed {
+                            self.last_transition = Ok(State::Closed);
+                        } else {
+                            self.last_transition = Err(e.clone());
                             // Ignored after a shutdown, which closed the output: nothing
                             // follows `ShutdownMessage`.
                             self.context.output.send(&ErrorMessage::from(&e));

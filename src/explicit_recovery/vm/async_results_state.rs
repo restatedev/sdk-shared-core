@@ -1,6 +1,7 @@
+use crate::explicit_recovery::vm::errors::notification_handles_exhausted;
 use crate::explicit_recovery::Notification;
 use crate::service_protocol::explicit_recovery::messages::result_notification_message;
-use crate::{NotificationHandle, Value, CANCEL_NOTIFICATION_HANDLE};
+use crate::{Error, NotificationHandle, Value, CANCEL_NOTIFICATION_HANDLE};
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZero;
 
@@ -43,6 +44,8 @@ pub(crate) enum Notified {
     UnknownResultId,
     /// The result is of a variant the action does not allow.
     UnexpectedVariant(Expect),
+    /// A `StateKeys` result contained a key that is not valid UTF-8.
+    InvalidStateKey(std::string::FromUtf8Error),
 }
 
 #[derive(Debug)]
@@ -59,7 +62,8 @@ struct Ready {
 pub(crate) struct AsyncResultsState {
     pending: HashMap<NonZero<u32>, (NotificationHandle, Expect)>,
     ready: VecDeque<Ready>,
-    next_notification_handle: u32,
+    /// `None` once `u32::MAX` was handed out: handles never wrap.
+    next_notification_handle: Option<u32>,
     /// How many of the notifications the runtime sent were handed out:
     /// `ShutdownMessage.processed_notifications`.
     processed_notifications: u32,
@@ -71,32 +75,54 @@ impl Default for AsyncResultsState {
             pending: Default::default(),
             ready: Default::default(),
             // 1 to 16 are reserved, as CoreVM's built-in signals: 1 is the cancel signal.
-            next_notification_handle: 17,
+            next_notification_handle: Some(17),
             processed_notifications: 0,
         }
     }
 }
 
 impl AsyncResultsState {
+    /// Allocate the next handle without registering a pending result id.
+    pub(crate) fn allocate_handle(&mut self) -> Result<NotificationHandle, Error> {
+        let next = self
+            .next_notification_handle
+            .ok_or_else(notification_handles_exhausted)?;
+        self.next_notification_handle = next.checked_add(1);
+        Ok(NotificationHandle::from(next))
+    }
+
+    /// Register a previously allocated handle for an action that has now been sent.
+    pub(crate) fn register_pending(
+        &mut self,
+        result_id: NonZero<u32>,
+        handle: NotificationHandle,
+        expect: Expect,
+    ) {
+        self.pending.insert(result_id, (handle, expect));
+    }
+
     /// A handle for the result `result_id`.
     pub(crate) fn create_handle(
         &mut self,
         result_id: NonZero<u32>,
         expect: Expect,
-    ) -> NotificationHandle {
-        let handle = self.next_handle();
-        self.pending.insert(result_id, (handle, expect));
-        handle
+    ) -> Result<NotificationHandle, Error> {
+        let handle = self.allocate_handle()?;
+        self.register_pending(result_id, handle, expect);
+        Ok(handle)
     }
 
     /// A handle for a result the VM knows by itself, ready at once.
-    pub(crate) fn create_resolved_handle(&mut self, value: Value) -> NotificationHandle {
-        let handle = self.next_handle();
+    pub(crate) fn create_resolved_handle(
+        &mut self,
+        value: Value,
+    ) -> Result<NotificationHandle, Error> {
+        let handle = self.allocate_handle()?;
         self.ready.push_back(Ready {
             notification: Notification { handle, value },
             from_runtime: false,
         });
-        handle
+        Ok(handle)
     }
 
     /// The runtime sent the result `result_id`.
@@ -111,12 +137,13 @@ impl AsyncResultsState {
         if !expect.allows(&result) {
             return Notified::UnexpectedVariant(*expect);
         }
+        let value = match Value::try_from(result) {
+            Ok(value) => value,
+            Err(err) => return Notified::InvalidStateKey(err),
+        };
         let (handle, _) = self.pending.remove(&result_id).unwrap();
         self.ready.push_back(Ready {
-            notification: Notification {
-                handle,
-                value: result.into(),
-            },
+            notification: Notification { handle, value },
             from_runtime: true,
         });
         Notified::Ok
@@ -137,24 +164,42 @@ impl AsyncResultsState {
     pub(crate) fn take_next(&mut self) -> Option<Notification> {
         let ready = self.ready.pop_front()?;
         if ready.from_runtime {
-            self.processed_notifications += 1;
+            self.processed_notifications = self.processed_notifications.saturating_add(1);
         }
         Some(ready.notification)
-    }
-
-    /// Forget `handle`, of an action that was never sent.
-    pub(crate) fn forget(&mut self, handle: NotificationHandle) {
-        self.pending.retain(|_, (pending, _)| *pending != handle);
-        self.ready.retain(|r| r.notification.handle != handle);
     }
 
     pub(crate) fn processed_notifications(&self) -> u32 {
         self.processed_notifications
     }
+}
 
-    fn next_handle(&mut self) -> NotificationHandle {
-        let handle = NotificationHandle::from(self.next_notification_handle);
-        self.next_notification_handle += 1;
-        handle
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::errors::codes;
+
+    #[test]
+    fn notification_handles_do_not_wrap_on_exhaustion() {
+        let mut state = AsyncResultsState {
+            next_notification_handle: Some(u32::MAX),
+            ..Default::default()
+        };
+        let last = state.create_resolved_handle(Value::Void).unwrap();
+        assert_eq!(last, NotificationHandle::from(u32::MAX));
+        let err = state.create_resolved_handle(Value::Void).unwrap_err();
+        assert_eq!(err.code(), codes::INTERNAL.code());
+        assert_ne!(last, CANCEL_NOTIFICATION_HANDLE);
+    }
+
+    #[test]
+    fn processed_notifications_saturates_instead_of_overflowing() {
+        let mut state = AsyncResultsState {
+            processed_notifications: u32::MAX,
+            ..Default::default()
+        };
+        state.notify_cancel();
+        assert!(state.take_next().is_some());
+        assert_eq!(state.processed_notifications(), u32::MAX);
     }
 }
