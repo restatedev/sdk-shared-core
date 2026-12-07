@@ -116,3 +116,31 @@ fn a_statement_past_the_largest_file_fails_alone() -> Result<()> {
         Ok(())
     })
 }
+
+/// Truncating the private WAL after each commit removes its entries from
+/// `private.dirty` instead of leaving tombstones that accumulate against
+/// `max_private_bytes` (Prior H6).
+#[test]
+fn repeated_wal_commits_do_not_accumulate_against_private_limit() -> Result<()> {
+    futures::executor::block_on(async {
+        let store = Arc::new(MemoryKv::default());
+        let limits = Limits {
+            max_private_bytes: 512 << 10,
+            ..Limits::default()
+        };
+        let db = Db::open_with(store.clone(), StateOptions::default(), limits).await?;
+        db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB)")
+            .await?;
+        // 20 separate ~100 KiB commits (~2 MiB total WAL written across the
+        // session) under a 512 KiB `max_private_bytes` budget.
+        for i in 0..20 {
+            db.execute(&format!("INSERT INTO t VALUES({i}, randomblob(100000))"))
+                .await?;
+        }
+        assert_eq!(
+            db.query("SELECT count(*) FROM t").await?[0][0].as_int(),
+            Some(20)
+        );
+        Ok(())
+    })
+}

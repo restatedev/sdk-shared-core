@@ -133,3 +133,126 @@ fn a_call_that_changes_nothing_flushes_nothing() -> Result<()> {
         Ok(())
     })
 }
+
+/// `ROLLBACK TO savepoint` inside a transaction that changed the schema must
+/// keep `schema_changed_in_transaction = true` so the outer `ROLLBACK` still
+/// expires statements prepared after the savepoint rollback (SQL-1).
+#[test]
+fn rollback_to_savepoint_preserves_schema_changed_in_transaction() -> Result<()> {
+    futures::executor::block_on(async {
+        let db = open().await?;
+        db.execute("BEGIN").await?;
+        db.execute("CREATE TABLE a(x INT)").await?;
+        db.execute("SAVEPOINT s1").await?;
+        db.execute("ROLLBACK TO s1").await?;
+        assert!(engine(&db, |e| e.schema_changed_in_transaction).await);
+        db.execute("INSERT INTO a VALUES (1)").await?;
+        db.execute("ROLLBACK").await?;
+        assert!(engine(&db, |e| e.statements.is_empty()).await);
+        assert!(engine(&db, |e| !e.schema_changed_in_transaction).await);
+
+        db.execute("CREATE TABLE c(y TEXT)").await?;
+        assert!(
+            db.execute("INSERT INTO a VALUES (1)").await.is_err(),
+            "stale statement for rolled-back table `a` must not execute against `c`"
+        );
+        assert_eq!(
+            db.query("SELECT count(*) FROM c").await?[0][0].as_int(),
+            Some(0)
+        );
+        Ok(())
+    })
+}
+
+/// A fatal I/O failure inside `measure_changed_schema` must fail the call
+/// rather than swallowing the error and returning `Ok` on a poisoned session
+/// (SQL-2).
+#[test]
+fn measure_changed_schema_propagates_fatal_io_errors() -> Result<()> {
+    futures::executor::block_on(async {
+        let store = Arc::new(MemoryKv::default());
+        let cache = crate::state::simulation::open_cache(crate::state::simulation::cache_config(
+            1 << 20,
+            4 << 20,
+        ));
+        let opts = crate::state::StateOptions {
+            frame_pages: 1,
+            prefetch_pages: 0,
+            ..Default::default()
+        };
+        let setup = Database::open(store.clone()).options(opts.clone()).await?;
+        setup
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            .await?;
+        setup.checkpoint().await?;
+        setup.save().await?;
+
+        let db = Database::open(store)
+            .options(opts)
+            .cached(&cache, "sql2-test")
+            .await?;
+        // Clear turso's page cache and arm a KvIo fault so reading `sqlite_schema`
+        // inside `measure_changed_schema` hits a fatal I/O error.
+        let _rx = engine(&db, |e| {
+            e.connection
+                .as_ref()
+                .unwrap()
+                .get_pager()
+                .clear_page_cache(false);
+            e.io.arm_fault(1, false, false)
+        })
+        .await;
+        let res = db.query("SELECT 'create'").await;
+        assert!(
+            res.is_err(),
+            "fatal error in measure_changed_schema must not return Ok"
+        );
+        assert!(!db.is_usable());
+        Ok(())
+    })
+}
+
+/// A fatal storage error during a prepared statement inside a `transaction()`
+/// body must surface the fatal error instead of `Refused(BODY_ENDED)` (Prior H7).
+#[test]
+fn run_prepared_surfaces_fatal_error_before_body_ended() -> Result<()> {
+    futures::executor::block_on(async {
+        let store = Arc::new(MemoryKv::default());
+        let opts = crate::state::StateOptions {
+            frame_pages: 1,
+            prefetch_pages: 0,
+            ..Default::default()
+        };
+        let setup = Database::open(store.clone()).options(opts.clone()).await?;
+        setup
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            .await?;
+        setup
+            .execute(
+                "WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<200) \
+                 INSERT INTO t SELECT x, printf('%0500d', x) FROM c",
+            )
+            .await?;
+        setup.checkpoint().await?;
+        setup.save().await?;
+
+        let db = Database::open(store).options(opts).await?;
+        db.use_cache(None).await?;
+        let sql = "SELECT length(body) FROM t WHERE id = ?1";
+        // Prepare and cache `sql` in `db.statements`.
+        db.query_with(sql, [crate::sql::Value::from_i64(1)]).await?;
+        db.begin().await?;
+        // Shut down the adapter so reading cold page for id=200 fails fatally.
+        engine(&db, |e| e.io.shutdown()).await;
+        let err = db
+            .query_with(sql, [crate::sql::Value::from_i64(200)])
+            .await
+            .unwrap_err();
+        assert!(
+            !err.is::<crate::sql::Refused>(),
+            "fatal I/O error must not be masked as Refused(BODY_ENDED): {err}"
+        );
+        assert!(!db.is_usable());
+        Ok(())
+    })
+}

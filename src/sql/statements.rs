@@ -206,10 +206,15 @@ impl Cache {
                     None => continue,
                 }
             }
-            // Another session may have added one of this hash since: look
-            // again, as it may be equal.
-            let now = state.by_hash.get(&hash).map_or(0, Vec::len);
-            if now != candidates.len() {
+            // Another session may have added or replaced one of this hash
+            // since: look again if the bucket's id sequence changed.
+            let now = state.by_hash.get(&hash).map(Vec::as_slice).unwrap_or(&[]);
+            if now.len() != candidates.len()
+                || now
+                    .iter()
+                    .zip(&candidates)
+                    .any(|(&id, &(seen, _))| id != seen)
+            {
                 continue;
             }
             state.next_id += 1;
@@ -274,10 +279,11 @@ impl Cache {
             state.clock += 1;
             let clock = state.clock;
             let schema = state.schemas.get_mut(&id);
-            let entry = schema.and_then(|schema| schema.programs.get_mut(sql));
-            entry.map(|entry| {
+            schema.and_then(|schema| {
+                let entry = schema.programs.get_mut(sql)?;
+                schema.used = clock;
                 entry.used = clock;
-                entry.program.clone()
+                Some(entry.program.clone())
             })
         };
         let Some(program) = found else {
@@ -305,6 +311,7 @@ impl Cache {
         let Some(schema) = state.schemas.get_mut(&id) else {
             return;
         };
+        schema.used = clock;
         if let Some(entry) = schema.programs.get_mut(sql) {
             entry.used = clock;
             return;

@@ -653,3 +653,49 @@ fn the_programs_are_bounded_in_estimated_bytes() -> Result<()> {
         Ok(())
     })
 }
+
+/// `Cache::lookup` refreshes the owning schema's LRU clock so an actively used
+/// schema is not evicted ahead of a newer idle schema.
+#[test]
+fn lookup_refreshes_schema_lru_clock() -> Result<()> {
+    futures::executor::block_on(async {
+        let cache = Arc::new(Cache::with_limits(Limits {
+            schemas: 2,
+            ..Limits::default()
+        }));
+        // Open both sessions first so neither refreshes the empty schema later.
+        let a = open(&cache).await?;
+        let b = open(&cache).await?;
+
+        a.execute("CREATE TABLE a_tbl(x INT)").await?;
+        a.query("SELECT x FROM a_tbl").await?;
+        let id_a = a.schema().await.unwrap();
+
+        // Creating `b_tbl` evicts the older empty schema, leaving {id_a, id_b}.
+        b.execute("CREATE TABLE b_tbl(x INT)").await?;
+        b.query("SELECT x FROM b_tbl").await?;
+        let id_b = b.schema().await.unwrap();
+        assert_ne!(id_a, id_b);
+        assert!(cache.program(id_a, "SELECT x FROM a_tbl").is_some());
+
+        // Clear `a`'s local statement map so the next run hits `cache.lookup(id_a, ...)`.
+        {
+            let mut session = a.shared.lock().await;
+            session.engine().unwrap().statements.clear();
+        }
+        a.query("SELECT x FROM a_tbl").await?;
+
+        // Opening a fresh empty DB interns 1 new schema (the empty schema),
+        // which must evict idle `id_b` rather than recently looked-up `id_a`.
+        let _c = open(&cache).await?;
+        assert!(
+            cache.program(id_a, "SELECT x FROM a_tbl").is_some(),
+            "actively looked-up schema `a` should survive eviction"
+        );
+        assert!(
+            cache.program(id_b, "SELECT x FROM b_tbl").is_none(),
+            "idle schema `b` should have been evicted"
+        );
+        Ok(())
+    })
+}
