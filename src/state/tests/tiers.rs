@@ -1,6 +1,6 @@
 //! Packs in two tiers: a checkpoint's pack goes to L0, in Restate, until L0
 //! holds `l0_bytes`; the next goes to L1, in S3, with everything L0 held.
-use crate::state::{simulation::*, Result, State, StateOptions};
+use crate::state::{blobs::BlobStore, simulation::*, Result, State, StateOptions};
 use std::sync::Arc;
 
 /// A page that compresses to about its size.
@@ -258,6 +258,92 @@ fn an_open_without_s3_of_a_state_in_l1_fails_clearly() -> Result<()> {
         };
         let error = error.expect("an error").to_string();
         assert!(error.contains("L1"), "{error}");
+        Ok(())
+    })
+}
+
+/// When a database spills to L1, then shrinks below `l0_bytes` and takes two
+/// L0 checkpoints, the dead L1 pack is collected even though both the current
+/// and previous checkpoints are now in L0.
+#[test]
+fn l1_packs_are_collected_after_shrinking_back_to_l0() -> Result<()> {
+    futures::executor::block_on(async {
+        let (store, s3) = (Arc::new(MemoryKv::default()), MemoryBlobs::default());
+        let state = State::open(store.clone())
+            .checkpoints(Arc::new(s3.clone()))
+            .options(options())
+            .await?;
+        // Spill to L1 (about 128 KiB > 64 KiB l0_bytes).
+        write(&state, 0..32, 0).await?;
+        let report = write(&state, 32..33, 0).await?;
+        assert!(report.checkpoint.is_some_and(|c| c.promoted));
+        assert!(
+            !s3.list("l1/").await?.is_empty(),
+            "expected at least one L1 pack"
+        );
+
+        // Shrink the file down to 1 page and overwrite it so no L1 frame is
+        // referenced anymore.
+        let mut mutation = state.mutation();
+        mutation.set_len(4096)?;
+        mutation.write(0, Some(noise(99)))?;
+        mutation.flush().await?;
+
+        // Two more small L0 checkpoints: the first moves the L1 checkpoint to
+        // previous, the second drops it from previous completely.
+        let r1 = write(&state, 0..1, 100).await?;
+        assert!(r1.checkpoint.is_some_and(|c| !c.promoted));
+        let r2 = write(&state, 0..1, 101).await?;
+        assert!(r2.checkpoint.is_some_and(|c| !c.promoted));
+
+        assert!(
+            s3.list("l1/").await?.is_empty(),
+            "dead L1 packs should be deleted after shrinking to L0: {:?}",
+            s3.list("l1/").await?
+        );
+        Ok(())
+    })
+}
+
+/// A stale state whose flush will be refused because another state already
+/// flushed does not upload a wasted checkpoint or poison shared backoff.
+#[test]
+fn a_stale_state_skips_checkpoint_and_preserves_backoff() -> Result<()> {
+    futures::executor::block_on(async {
+        let (store, s3) = (Arc::new(MemoryKv::default()), MemoryBlobs::default());
+        let setup = Setup {
+            options: StateOptions {
+                checkpoint_entries: 1,
+                l0_bytes: 0,
+                ..Default::default()
+            },
+            cache: Some(fresh_namespace()),
+            packs: Some(s3.clone()),
+        };
+        let state1 = setup.open(store.clone()).await?;
+        write(&state1, 0..1, 1).await?;
+        // Open two states at version 1; state2 advances to version 2.
+        let stale = setup.open(store.clone()).await?;
+        let active = setup.open(store.clone()).await?;
+        write(&active, 0..1, 2).await?;
+
+        let puts_before = s3.puts();
+        // Even with S3 failing, stale state must fail before attempting a checkpoint.
+        s3.fail_after(Some(0));
+        assert!(write(&stale, 0..1, 3).await.is_err());
+        assert_eq!(
+            s3.puts(),
+            puts_before,
+            "stale state should not upload to S3"
+        );
+
+        // Restore S3 and verify active state's checkpoint is not backed off.
+        s3.fail_after(None);
+        let report = write(&active, 0..1, 4).await?;
+        assert!(
+            report.checkpoint.is_some(),
+            "shared backoff should not have been poisoned by stale state"
+        );
         Ok(())
     })
 }

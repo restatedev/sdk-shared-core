@@ -188,10 +188,7 @@ pub use object::ObjectStoreBlobs;
 mod object {
     use super::BlobStore;
     use bytes::Bytes;
-    use futures::{
-        future::{try_join_all, BoxFuture},
-        StreamExt, TryStreamExt,
-    };
+    use futures::{future::BoxFuture, StreamExt, TryStreamExt};
     use object_store::{path::Path, Error, ObjectStore, ObjectStoreExt};
     use std::{io, ops::Range, sync::Arc};
 
@@ -202,6 +199,8 @@ mod object {
     const UPLOAD_PART: usize = 8 << 20;
     /// Parts of one upload in flight at once.
     const PARTS_IN_FLIGHT: usize = 4;
+    /// Deletes in flight at once.
+    const DELETES_IN_FLIGHT: usize = 32;
 
     /// A [`BlobStore`] in an object store, under a prefix of its own (one per
     /// namespace: the object's service and key, say): S3 through the feature
@@ -283,7 +282,11 @@ mod object {
 
         fn delete<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, io::Result<()>> {
             Box::pin(async move {
-                try_join_all(keys.iter().map(|key| self.delete_one(key))).await?;
+                let deletes: Vec<_> = keys.iter().map(|key| self.delete_one(key)).collect();
+                futures::stream::iter(deletes)
+                    .buffer_unordered(DELETES_IN_FLIGHT)
+                    .try_collect::<Vec<()>>()
+                    .await?;
                 Ok(())
             })
         }

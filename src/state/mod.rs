@@ -223,6 +223,9 @@ struct Shared {
     /// When the next checkpoint may be tried, after some failed: the
     /// cache's, which the namespace's next states share, if it has one.
     backoff: Mutex<Backoff>,
+    /// Whether an L1 GC sweep is pending after a checkpoint stopped
+    /// referencing L1 packs (mirrored in the cache if present).
+    l1_gc_pending: AtomicBool,
 }
 
 impl Shared {
@@ -410,6 +413,7 @@ impl State {
             .as_ref()
             .map(NamespaceCache::backoff)
             .unwrap_or_default();
+        let l1_gc_pending = cache.as_ref().is_some_and(NamespaceCache::l1_gc_pending);
         Ok(Self {
             shared: Arc::new(Shared {
                 snapshot: Mutex::new(Arc::new(snapshot)),
@@ -420,6 +424,7 @@ impl State {
                 poisoned: AtomicBool::new(false),
                 flushing: AtomicBool::new(false),
                 backoff: Mutex::new(backoff),
+                l1_gc_pending: AtomicBool::new(l1_gc_pending),
             }),
         })
     }
@@ -689,15 +694,12 @@ impl Mutation {
             return Err(format!("invalid file length {len}").into());
         }
         self.change(|written| {
-            // Every page past it a hole: those written in the mutation too, as an
-            // earlier shrink may have cut flushed pages there.
+            // Every page past it becomes a hole: drop pages written past `len`
+            // and record the lowest cut so only pages below the final size need
+            // explicit holes if the mutation later grows back.
             let kept = len.div_ceil(PAGE);
-            for (_, image) in written.pages.range_mut(kept..) {
-                *image = None;
-            }
-            for page in kept..written.size.div_ceil(PAGE) {
-                written.pages.insert(page, None);
-            }
+            written.pages.retain(|&page, _| page < kept);
+            written.cut = Some(written.cut.map_or(kept, |cut| cut.min(kept)));
             written.size = len;
             written.sized = true;
         });
@@ -712,6 +714,7 @@ impl Mutation {
             size,
             pages: Default::default(),
             sized: false,
+            cut: None,
         });
         f(written);
     }
@@ -762,9 +765,23 @@ impl Mutation {
         // tries again, the next one first, then fewer and fewer of them
         // ([`Backoff`]); one asked for is tried regardless.
         let version = snapshot.version();
+        let has_changes = snapshot.changes(&mut files, &mut records);
+        if has_changes
+            && shared
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.committed() != Some(version))
+        {
+            running.returned = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "another state flushed since this one opened; reopen",
+            )
+            .into());
+        }
         let allowed = shared.backoff.lock().unwrap().allows(version);
         let due = self.checkpoint || (snapshot.due() && allowed);
-        let (staged, failed) = match snapshot.changes(&mut files, &mut records) && due {
+        let (staged, failed) = match has_changes && due {
             // Built and put (compressing the pack, uploading it) as a task of
             // the runtime: not on the thread that polls the flush (an SDK's
             // own, say), and aborted with it if the flush is dropped.
@@ -789,11 +806,42 @@ impl Mutation {
             shared.backoff(Backoff::succeeded);
         }
         report.checkpoint_failed = failed;
+        let dropped_previous = snapshot.head().previous;
+        let prev_had_l1 = snapshot
+            .durable
+            .manifest
+            .packs()
+            .into_iter()
+            .any(|pack| pack.tier == format::Tier::L1);
+        let now_has_l1 = after
+            .durable
+            .manifest
+            .packs()
+            .into_iter()
+            .any(|pack| pack.tier == format::Tier::L1);
         *shared.snapshot.lock().unwrap() = Arc::new(after);
         running.done = true;
         if let Some(checkpoint) = &mut report.checkpoint {
-            match shared.collect_garbage(false).await {
-                Ok(deleted) => checkpoint.deleted = deleted,
+            let dropped_l1 = dropped_previous.is_some_and(|c| c.pack.tier == format::Tier::L1);
+            let pending_l1 = shared.l1_gc_pending.load(Ordering::SeqCst);
+            let scan_l1 = dropped_l1 || prev_had_l1 || now_has_l1 || pending_l1;
+            let next_pending = prev_had_l1 && !now_has_l1;
+            if next_pending {
+                shared.l1_gc_pending.store(true, Ordering::SeqCst);
+                if let Some(cache) = &shared.cache {
+                    cache.set_l1_gc_pending(true);
+                }
+            }
+            match shared.collect_garbage(scan_l1).await {
+                Ok(deleted) => {
+                    checkpoint.deleted = deleted;
+                    if pending_l1 && !next_pending {
+                        shared.l1_gc_pending.store(false, Ordering::SeqCst);
+                        if let Some(cache) = &shared.cache {
+                            cache.set_l1_gc_pending(false);
+                        }
+                    }
+                }
                 Err(error) => report.collection_failed = Some(error.to_string()),
             }
         }
