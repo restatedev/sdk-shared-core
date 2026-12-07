@@ -1,4 +1,4 @@
-use crate::explicit_recovery::vm::errors::result_ids_exhausted;
+use crate::explicit_recovery::vm::errors::{result_ids_exhausted, span_ids_exhausted};
 use crate::explicit_recovery::Options;
 use crate::service_protocol::explicit_recovery::messages::{self, RestateMessage};
 use crate::service_protocol::explicit_recovery::ProtocolVersion;
@@ -32,7 +32,8 @@ pub(crate) struct Ids {
     next_result_id: Option<NonZero<u32>>,
     /// The ids below are those of the earlier attempts.
     first_result_id: u32,
-    next_span_id: NonZero<u32>,
+    /// `None` once `u32::MAX` was handed out: ids never wrap.
+    next_span_id: Option<NonZero<u32>>,
 }
 
 impl Default for Ids {
@@ -40,7 +41,7 @@ impl Default for Ids {
         Ids {
             next_result_id: NonZero::new(1),
             first_result_id: 1,
-            next_span_id: NonZero::new(1).unwrap(),
+            next_span_id: NonZero::new(1),
         }
     }
 }
@@ -62,10 +63,10 @@ impl Ids {
         result_id < self.first_result_id
     }
 
-    pub(crate) fn next_span_id(&mut self) -> NonZero<u32> {
-        let next = self.next_span_id;
-        self.next_span_id = self.next_span_id.saturating_add(1);
-        next
+    pub(crate) fn next_span_id(&mut self) -> Result<NonZero<u32>, Error> {
+        let next = self.next_span_id.ok_or_else(span_ids_exhausted)?;
+        self.next_span_id = next.checked_add(1);
+        Ok(next)
     }
 }
 
@@ -122,5 +123,22 @@ impl Context {
 
     pub(crate) fn expect_start_info(&self) -> &StartInfo {
         self.start_info().expect("state is not WaitingStart")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::errors::codes;
+
+    #[test]
+    fn span_ids_fail_on_exhaustion_instead_of_duplicating() {
+        let mut ids = Ids {
+            next_span_id: NonZero::new(u32::MAX),
+            ..Default::default()
+        };
+        assert_eq!(ids.next_span_id().unwrap().get(), u32::MAX);
+        let err = ids.next_span_id().unwrap_err();
+        assert_eq!(err.code(), codes::INTERNAL.code());
     }
 }

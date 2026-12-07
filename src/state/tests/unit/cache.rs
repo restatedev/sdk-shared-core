@@ -382,3 +382,73 @@ fn evicted_values_are_written_to_disk_and_counted() {
         assert_eq!(stats.dropped_queue + stats.dropped_buffer, 0, "{stats:?}");
     })
 }
+
+/// Default `KvStore::commit` queues `head_key` before `deletes` so a
+/// prefix-crash on a non-atomic store never deletes tail entries needed by
+/// the previous head.
+#[test]
+fn default_kv_commit_puts_head_before_deletes() {
+    struct Recording {
+        ops: Mutex<Vec<String>>,
+    }
+    impl KvStore for Recording {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, io::Result<Option<Bytes>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn put(&self, key: &str, _: Bytes) -> io::Result<()> {
+            self.ops.lock().unwrap().push(format!("put:{key}"));
+            Ok(())
+        }
+        fn delete(&self, key: &str) -> io::Result<()> {
+            self.ops.lock().unwrap().push(format!("del:{key}"));
+            Ok(())
+        }
+        fn sync(&self) -> BoxFuture<'_, io::Result<()>> {
+            self.ops.lock().unwrap().push("sync".to_owned());
+            Box::pin(async { Ok(()) })
+        }
+    }
+    futures::executor::block_on(async {
+        let store = Recording {
+            ops: Mutex::default(),
+        };
+        let deletes = vec!["tail/1".to_owned(), "tail/2".to_owned()];
+        store
+            .commit(
+                vec![("tail/3".to_owned(), Bytes::from_static(b"v"))],
+                &deletes,
+                HEAD_KEY,
+                Bytes::from_static(b"h"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *store.ops.lock().unwrap(),
+            vec![
+                "put:tail/3",
+                &format!("put:{HEAD_KEY}"),
+                "del:tail/1",
+                "del:tail/2",
+                "sync",
+            ]
+        );
+    });
+}
+
+/// Dead weak namespace entries are swept amortised so `live.owners` stays
+/// bounded without scanning on every open.
+#[test]
+fn live_namespaces_prune_amortised_as_namespaces_churn() {
+    let cache = crate::state::simulation::open_cache(PageCacheConfig {
+        namespace_bytes: 4 * NAMESPACE_WEIGHT,
+        ..crate::state::simulation::cache_config(1 << 20, 4 << 20)
+    });
+    for n in 0..500 {
+        drop(cache.namespace(&format!("ns-{n}")));
+    }
+    let live_len = cache.shared.live.lock().unwrap().owners.len();
+    assert!(
+        live_len < 200,
+        "dead live entries were not pruned: {live_len}"
+    );
+}

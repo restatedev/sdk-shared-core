@@ -1044,9 +1044,11 @@ impl Engine {
         if self.schema_changed_in_transaction && (!self.in_transaction() || sql.rollback) {
             self.statements.clear();
             self.checkpoint_statement = None;
-            self.schema_changed_in_transaction = false;
+            if !self.in_transaction() {
+                self.schema_changed_in_transaction = false;
+            }
         }
-        if self.in_transaction() && sql.schema {
+        if self.in_transaction() && (sql.schema || sql.unshared || sql.connection_state) {
             self.schema_changed_in_transaction = true;
         }
     }
@@ -1149,14 +1151,29 @@ impl Engine {
             yield_outside_task().await;
         }
         if weigh {
-            // Without a size the engine is just not parked.
-            self.schema_bytes = self.measure_schema().await.ok();
-            self.schema_changed = false;
+            // Without a size the engine is just not parked, unless a fatal
+            // I/O error poisoned the session.
+            match self.measure_schema().await {
+                Ok(bytes) => {
+                    self.schema_bytes = Some(bytes);
+                    self.schema_changed = false;
+                }
+                Err(error) if !self.is_usable() => return Err(error),
+                Err(_) => {
+                    self.schema_bytes = None;
+                    self.schema_changed = false;
+                }
+            }
         }
-        if share && self.share_schema().await.is_err() {
-            // Sharing is an optimization: the commit goes on, without an id
-            // (screen took the last one away) until a later read succeeds.
-            self.schema = None;
+        if share {
+            // Sharing is an optimization: a non-fatal SQL error lets the commit
+            // go on without an id, while a fatal I/O error fails the commit.
+            if let Err(error) = self.share_schema().await {
+                if !self.is_usable() {
+                    return Err(error);
+                }
+                self.schema = None;
+            }
         }
         Ok(())
     }
@@ -1353,16 +1370,20 @@ impl Engine {
         }
         // Named as it ran: a schema changed since its last run prepares it anew.
         let columns = columns_of(&statement, kept);
+        let failure = match ran {
+            Ok(rows) => Ok(rows),
+            Err(Failure::Sql(error)) => Err(error),
+            Err(Failure::Fatal(error)) => return Err(error),
+        };
         if self.in_body && self.connection.as_ref().unwrap().get_auto_commit() {
             return Err(Refused::boxed(BODY_ENDED));
         }
-        let rows = match ran {
+        let rows = match failure {
             Ok(rows) => rows,
-            Err(Failure::Sql(error)) => {
+            Err(error) => {
                 self.poisoned = false;
                 return Err(error.into());
             }
-            Err(Failure::Fatal(error)) => return Err(error),
         };
         self.poisoned = false;
         self.keep(key.into(), statement, longest, mentions, columns.clone());
@@ -1399,13 +1420,26 @@ impl Engine {
         }
         self.poisoned = true;
         let compiling = Instant::now();
-        let mut statement = self.connection.as_ref().unwrap().prepare(sql)?;
+        let mut statement = match self.connection.as_ref().unwrap().prepare(sql) {
+            Ok(statement) => statement,
+            Err(error) => {
+                if !self.io.failed() && self.io.pending_count() == 0 {
+                    self.poisoned = false;
+                }
+                return Err(error.into());
+            }
+        };
         self.compiled(compiling.elapsed());
         let ran = query_engine(&self.io, &mut statement, usize::MAX).await;
         self.reprepared(&mut statement);
         let rows = match ran {
             Ok(rows) => rows,
-            Err(Failure::Sql(error)) => return Err(error.into()),
+            Err(Failure::Sql(error)) => {
+                if !self.io.failed() && self.io.pending_count() == 0 {
+                    self.poisoned = false;
+                }
+                return Err(error.into());
+            }
             Err(Failure::Fatal(error)) => return Err(error),
         };
         self.poisoned = false;

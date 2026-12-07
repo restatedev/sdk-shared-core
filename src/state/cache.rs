@@ -204,12 +204,19 @@ pub struct PageCache {
     parked: Arc<Mutex<Parked>>,
 }
 
+#[derive(Default)]
+struct LiveNamespaces {
+    owners: HashMap<String, Weak<Mutex<Owner>>>,
+    /// `owners.len()` threshold at which dead weak entries are swept.
+    prune_at: usize,
+}
+
 struct Shared {
     values: HybridCache<ValueKey, Bytes>,
     namespaces: Cache<String, Arc<Mutex<Owner>>>,
     /// Every namespace state a handle still holds, so that one namespace never
     /// has two states while a session uses it, even after LRU eviction.
-    live: Mutex<HashMap<String, Weak<Mutex<Owner>>>>,
+    live: Mutex<LiveNamespaces>,
     /// The namespace states with a flush whose outcome is unknown, kept until
     /// a sync settles it: an evicted one would forget that its next open
     /// must sync.
@@ -312,6 +319,7 @@ impl PageCache {
             Some(entry) => entry.value().clone(),
             None => {
                 let owner = live
+                    .owners
                     .get(key)
                     .and_then(Weak::upgrade)
                     .unwrap_or_else(|| Arc::new(Mutex::new(Owner::new(&self.shared.ids))));
@@ -319,8 +327,18 @@ impl PageCache {
                 owner
             }
         };
-        live.retain(|_, owner| owner.strong_count() > 0);
-        live.insert(key.to_owned(), Arc::downgrade(&owner));
+        let weak = Arc::downgrade(&owner);
+        if live
+            .owners
+            .get(key)
+            .is_none_or(|existing| !existing.ptr_eq(&weak))
+        {
+            live.owners.insert(key.to_owned(), weak);
+            if live.owners.len() > live.prune_at {
+                live.owners.retain(|_, owner| owner.strong_count() > 0);
+                live.prune_at = live.owners.len().saturating_mul(2).max(64);
+            }
+        }
         drop(live);
         let id = owner.lock().unwrap().id;
         NamespaceCache {
@@ -394,6 +412,9 @@ struct Owner {
     settled: u64,
     /// When the next checkpoint may be tried, after some failed.
     backoff: Backoff,
+    /// A recent checkpoint stopped referencing L1 packs; the next checkpoint
+    /// must sweep L1 once that checkpoint falls off `head.previous`.
+    l1_gc_pending: bool,
 }
 
 /// Checkpoints that failed in a row, and the version from which the next
@@ -469,7 +490,8 @@ impl NamespaceCache {
     /// memory tier holds (a large tail entry, say), on disk.
     fn keep(&self, key: ValueKey, value: &Bytes) {
         let shard = self.shared.values.memory().capacity() / MEMORY_SHARDS;
-        let location = match value.len() > shard {
+        let weight = key.name.len() + value.len() + ENTRY_OVERHEAD;
+        let location = match weight > shard {
             true => Location::OnDisk,
             false => Location::Default,
         };
@@ -613,6 +635,16 @@ impl NamespaceCache {
     /// Keep `backoff` for the namespace's next states.
     pub(crate) fn set_backoff(&self, backoff: Backoff) {
         self.owner().backoff = backoff;
+    }
+
+    /// Whether an L1 GC sweep is still needed after L1 packs were dropped.
+    pub(crate) fn l1_gc_pending(&self) -> bool {
+        self.owner().l1_gc_pending
+    }
+
+    /// Record whether an L1 GC sweep is still needed for this namespace.
+    pub(crate) fn set_l1_gc_pending(&self, pending: bool) {
+        self.owner().l1_gc_pending = pending;
     }
 
     /// The version of the writer's last durable flush, if still known.
@@ -787,6 +819,7 @@ impl Owner {
             unknown: 0,
             settled: 0,
             backoff: Backoff::default(),
+            l1_gc_pending: false,
         }
     }
 }

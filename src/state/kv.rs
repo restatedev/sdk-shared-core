@@ -39,12 +39,14 @@ pub trait KvStore: Send + Sync {
             Err(error) => Box::pin(futures::future::ready(Err(error))),
         }
     }
-    /// A flush's last step: put `puts`, delete `deletes`, put `head` under `head_key`,
-    /// the one write that commits, and wait until all of it is durable. Every write is queued
-    /// when this is called, as [`KvStore::put`]'s is.
+    /// A flush's last step: put `puts`, put `head` under `head_key` (the one write
+    /// that commits), delete `deletes`, and wait until all of it is durable. Every
+    /// write is queued when this is called, as [`KvStore::put`]'s is.
     ///
-    /// By default, those calls one by one, in that order, with [`KvStore::put_and_sync`] for the
-    /// head: a crash keeps a prefix of them. A store that can apply several writes together
+    /// By default, `puts` first, then `head` (before `deletes`, so a crash on a
+    /// non-atomic store never deletes tail entries the previous head still needs),
+    /// then `deletes`, then [`KvStore::sync`] (or [`KvStore::put_and_sync`] when
+    /// `deletes` is empty). A store that can apply several writes together
     /// (Restate's atomic group) overrides it, to apply all of them or none.
     fn commit<'a>(
         &'a self,
@@ -58,12 +60,18 @@ pub trait KvStore: Send + Sync {
                 return Box::pin(futures::future::ready(Err(error)));
             }
         }
+        if deletes.is_empty() {
+            return self.put_and_sync(head_key, head);
+        }
+        if let Err(error) = self.put(head_key, head) {
+            return Box::pin(futures::future::ready(Err(error)));
+        }
         for key in deletes {
             if let Err(error) = self.delete(key) {
                 return Box::pin(futures::future::ready(Err(error)));
             }
         }
-        self.put_and_sync(head_key, head)
+        self.sync()
     }
     /// Every key, stored or written since, as Restate's `getKeys`: what
     /// checkpoints kept here need, to delete the packs no checkpoint needs. A store that cannot fails with

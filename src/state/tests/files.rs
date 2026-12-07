@@ -358,3 +358,35 @@ fn a_page_just_flushed_is_read_without_the_store() -> Result<()> {
         Ok(())
     })
 }
+
+/// Shrinking a file larger than 1 GiB (e.g. sparse file or large VACUUM) does
+/// not materialize redundant hole entries or trip `MAX_DECODED`.
+#[test]
+fn shrinking_a_large_file_past_1gib_succeeds() -> Result<()> {
+    futures::executor::block_on(async {
+        let store = Arc::new(MemoryKv::default());
+        let state = State::open(store.clone()).options(tail_only()).await?;
+        let two_gib: u64 = 2 << 30;
+        let mut mutation = state.mutation();
+        mutation.set_len(two_gib)?;
+        mutation.write(0, Some(page(7)))?;
+        mutation.flush().await?;
+        assert_eq!(state.file().len(), two_gib);
+
+        let mut mutation = state.mutation();
+        mutation.set_len(4096)?;
+        let report = mutation.flush().await?;
+        assert!(
+            report.entry_bytes < 1024,
+            "unexpectedly large shrink entry: {}",
+            report.entry_bytes
+        );
+        assert_eq!(state.file().len(), 4096);
+        assert_eq!(byte(&state.file(), 0).await?, Some(7));
+
+        let reopened = State::open(store).options(tail_only()).await?;
+        assert_eq!(reopened.file().len(), 4096);
+        assert_eq!(byte(&reopened.file(), 0).await?, Some(7));
+        Ok(())
+    })
+}

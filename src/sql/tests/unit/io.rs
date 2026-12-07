@@ -171,3 +171,59 @@ fn a_page_that_is_not_a_btree_page_or_does_not_add_up_is_left_as_is() {
     runaway[content + 2..content + 4].copy_from_slice(&4000u16.to_be_bytes());
     assert!(tidied(&Page::from(runaway), false).is_none());
 }
+
+/// `settle_flushed` refreshes trailing header blocks (`index > 0`) even when
+/// block `0` was not part of the flush, and never fabricates zeros when
+/// `header_blocks` grows past what `flushed` contains (Prior H8).
+#[test]
+fn settle_flushed_updates_trailing_header_blocks_without_block_zero() -> crate::sql::Result<()> {
+    futures::executor::block_on(async {
+        let store = Arc::new(MemoryKv::default());
+        let io = KvIo::mount(store.clone()).await?;
+        // Construct an 8192-byte page 1 (2 blocks: block 0 has page size = 8192 at bytes 16..18).
+        let mut block0 = vec![0u8; BLOCK_SIZE];
+        block0[..16].copy_from_slice(b"SQLite format 3\0");
+        block0[16..18].copy_from_slice(&8192u16.to_be_bytes());
+        let block1_v1 = vec![0x11u8; BLOCK_SIZE];
+        let mut initial = block0.clone();
+        initial.extend_from_slice(&block1_v1);
+        io.write(DB, 0, &buffers(&initial)).await?;
+        io.publish().await?;
+        assert_eq!(
+            io.resident_block(DB, 1).as_deref(),
+            Some(block1_v1.as_slice())
+        );
+
+        // Modify ONLY block 1 (leaving block 0 untouched) and settle.
+        let block1_v2 = vec![0x22u8; BLOCK_SIZE];
+        io.write(DB, BLOCK_SIZE as u64, &buffers(&block1_v2))
+            .await?;
+        io.publish().await?;
+        assert_eq!(
+            io.resident_block(DB, 1).as_deref(),
+            Some(block1_v2.as_slice()),
+            "header block 1 must be updated even when block 0 was not flushed"
+        );
+
+        // If header_blocks grows from 1 to 2 and only block 0 is in `flushed`,
+        // block 1 must not be cached as all-zeros in `private.header`.
+        io.private.lock().unwrap().header = vec![Page::from(vec![0u8; BLOCK_SIZE])];
+        io.private
+            .lock()
+            .unwrap()
+            .flushed
+            .insert(0, Some(Page::from(block0)));
+        io.settle_flushed();
+        assert_eq!(
+            io.private.lock().unwrap().header.len(),
+            1,
+            "unflushed trailing header block must not be populated with zeros"
+        );
+        assert_eq!(
+            *io.block(DB, 1).await?,
+            block1_v2,
+            "block 1 should be fetched from backing file instead of zeroed header"
+        );
+        Ok(())
+    })
+}

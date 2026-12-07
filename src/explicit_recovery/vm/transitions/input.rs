@@ -12,7 +12,6 @@ use crate::service_protocol::explicit_recovery::messages::{
     SignalNotificationMessage, StartMessage, Void,
 };
 use crate::service_protocol::explicit_recovery::{MessageType, RawMessage};
-use crate::vm::errors::BadEagerStateKeyError;
 use crate::Error;
 use std::num::NonZero;
 use tracing::debug;
@@ -81,7 +80,11 @@ impl Transition<Context, NewStartMessage> for State {
                         )))
                     }
                 };
-                let key = String::from_utf8(entry.key.to_vec()).map_err(BadEagerStateKeyError)?;
+                let key = String::from_utf8(entry.key.to_vec()).map_err(|e| {
+                    protocol_violation(format!(
+                        "StartMessage.state_map key is not valid UTF-8: {e}"
+                    ))
+                })?;
                 // Unset: the key is known to have no value.
                 Ok((scope, key, entry.value.map(|value| value.content)))
             })
@@ -149,6 +152,11 @@ impl Transition<Context, NewResultNotification> for State {
             Notified::UnexpectedVariant(expect) => {
                 return Err(protocol_violation(format!(
                     "Result {result_id} is of a variant its action does not allow, expected {expect:?}"
+                )))
+            }
+            Notified::InvalidStateKey(err) => {
+                return Err(protocol_violation(format!(
+                    "Result {result_id} contains a state key that is not valid UTF-8: {err}"
                 )))
             }
         }

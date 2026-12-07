@@ -138,7 +138,12 @@ impl LocalState {
                 }
             }
             StateOp::Clear(scope, key) => {
-                self.scope_mut(scope).entries.insert(key, Entry::Absent);
+                let scope = self.scope_mut(scope);
+                if scope.is_partial {
+                    scope.entries.insert(key, Entry::Absent);
+                } else {
+                    scope.entries.remove(&key);
+                }
             }
             StateOp::ClearAll(scope) => {
                 let scope = self.scope_mut(scope);
@@ -146,5 +151,39 @@ impl LocalState {
                 scope.is_partial = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_on_complete_scope_removes_entry_without_tombstone() {
+        let mut state = LocalState::new(vec![], false, true);
+        state.apply(
+            StateOp::Set(
+                StateScope::Object,
+                "k1".to_owned(),
+                Bytes::from_static(b"v"),
+            ),
+            1024,
+        );
+        state.apply(StateOp::Clear(StateScope::Object, "k1".to_owned()), 1024);
+        assert!(state.object.entries.is_empty());
+        assert!(matches!(
+            state.get(StateScope::Object, "k1"),
+            LocalGet::Absent
+        ));
+
+        state.apply(
+            StateOp::Clear(StateScope::Invocation, "k2".to_owned()),
+            1024,
+        );
+        assert_eq!(state.invocation.entries.len(), 1);
+        assert!(matches!(
+            state.get(StateScope::Invocation, "k2"),
+            LocalGet::Absent
+        ));
     }
 }

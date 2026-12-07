@@ -306,6 +306,7 @@ async fn commit_pages(
         size,
         pages: pages.into_iter().collect(),
         sized: true,
+        cut: None,
     };
     let writes = Writes::from([(name.to_string(), written)]);
     Ok(snapshot.commit(writes, Records::new(), staged).await?.1)
@@ -363,6 +364,7 @@ fn a_failed_commit_leaves_the_state_as_it_was() -> io::Result<()> {
             size: 2 * PAGE,
             pages: Changes::from([(0, Some(varied(2)))]),
             sized: true,
+            cut: None,
         };
         let writes = Writes::from([("db".to_string(), written)]);
         let records = Records::from([("db".to_string(), Bytes::from_static(b"x"))]);
@@ -438,6 +440,56 @@ fn the_count_matches_a_recount_across_pushes_clones_commits_and_a_checkpoint() -
             };
             assert_eq!(rebased.read("db", at).await?, Some(expected), "page {at}");
         }
+        Ok(())
+    })
+}
+
+/// Cancelling a pending `Snapshot::fetch` removes its dead weak entry from
+/// `self.fetching` via the drop guard.
+#[test]
+fn cancelled_fetch_cleans_up_fetching_map() -> io::Result<()> {
+    struct HangingBlobs;
+    impl crate::state::blobs::BlobStore for HangingBlobs {
+        fn get_range<'a>(
+            &'a self,
+            _: &'a str,
+            _: Range<u64>,
+        ) -> BoxFuture<'a, io::Result<Option<Bytes>>> {
+            Box::pin(std::future::pending())
+        }
+        fn put<'a>(&'a self, _: &'a str, _: Bytes) -> BoxFuture<'a, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, _: &'a [String]) -> BoxFuture<'a, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list<'a>(&'a self, _: &'a str) -> BoxFuture<'a, io::Result<Vec<String>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+    futures::executor::block_on(async {
+        let tiered = Tiered::new(
+            Arc::new(MemoryKv::default()),
+            Some(Arc::new(HangingBlobs)),
+            None,
+        );
+        let snapshot =
+            Snapshot::open(Arc::new(tiered), StateOptions::default(), None, false).await?;
+        let at = Location {
+            pack: PackId {
+                version: 1,
+                nonce: 1,
+                tier: Tier::L1,
+            },
+            offset: 0,
+            len: 16,
+        };
+        let mut fut = Box::pin(snapshot.fetch(at, false));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(snapshot.fetching.lock().unwrap().len(), 1);
+        drop(fut);
+        assert!(snapshot.fetching.lock().unwrap().is_empty());
         Ok(())
     })
 }

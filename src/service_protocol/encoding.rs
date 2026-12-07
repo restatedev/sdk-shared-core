@@ -215,6 +215,11 @@ impl<T: Copy + TryFrom<u16, Error = UnknownMessageType>> Decoder<T> {
         self.buf.push(buf)
     }
 
+    /// Whether the decoder holds an incomplete message (partial header or payload).
+    pub fn has_buffered_data(&self) -> bool {
+        self.buf.remaining() > 0 || matches!(self.state, DecoderState::WaitingPayload(_))
+    }
+
     /// Try to consume the next protocol.message in the internal buffer.
     pub fn consume_next(&mut self) -> Result<Option<RawMessage<T>>, DecodingError> {
         loop {

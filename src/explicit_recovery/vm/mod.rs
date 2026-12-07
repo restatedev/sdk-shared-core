@@ -18,20 +18,19 @@ use super::{
 use crate::explicit_recovery::user_input::{check_scope, invocation_id};
 use crate::service_protocol::explicit_recovery::messages::atomic_group_action_message;
 use crate::service_protocol::explicit_recovery::{Decoder, ProtocolVersion};
-use crate::vm::errors::{
-    codes, missing_content_type, ClosedError, OutOfBoundsDuration, UnexpectedStateError,
-};
+use crate::vm::errors::{codes, missing_content_type, ClosedError};
 use crate::{
     AttachInvocationTarget, CallHandle, Error, Header, HeaderMap, NonEmptyValue,
     NotificationHandle, SendHandle, Target, VMResult,
 };
-use async_results_state::AsyncResultsState;
+use async_results_state::{AsyncResultsState, Expect};
 use bytes::{Buf, Bytes};
 use context::{Context, Output};
 use local_state::{LocalState, StateOp};
 use span_state::SpanState;
 use std::borrow::Cow;
 use std::fmt;
+use std::num::NonZero;
 use std::time::Duration;
 use strum::IntoStaticStr;
 use transitions::*;
@@ -52,8 +51,8 @@ pub(crate) struct Attempt {
 pub(crate) struct OpenGroup {
     actions: Vec<atomic_group_action_message::Action>,
     state_ops: Vec<StateOp>,
-    /// The handles the actions in the group returned.
-    handles: Vec<NotificationHandle>,
+    /// Pending results of the actions in the group, registered only once the group is sent.
+    pending_results: Vec<(NonZero<u32>, NotificationHandle, Expect)>,
 }
 
 #[derive(Debug, IntoStaticStr)]
@@ -72,7 +71,7 @@ impl State {
         match self {
             State::Closed => ClosedError::new(event.to_string()).into(),
             State::InAtomicGroup(..) => errors::not_allowed_in_atomic_group(event.to_string()),
-            s => UnexpectedStateError::new(s.into(), event.to_string()).into(),
+            s => errors::unexpected_state(s.into(), event.to_string()),
         }
     }
 }
@@ -152,16 +151,6 @@ impl CoreExplicitRecoveryVM {
         };
         self.check_input(true, check)
     }
-
-    fn invoke_time(&mut self, invoke_at: Option<Duration>) -> VMResult<u64> {
-        match u64::try_from(invoke_at.unwrap_or_default().as_millis()) {
-            Ok(invoke_time) => Ok(invoke_time),
-            Err(e) => {
-                self.do_transition(HitError(OutOfBoundsDuration("invoke time", e).into()))?;
-                unreachable!();
-            }
-        }
-    }
 }
 
 impl ExplicitRecoveryVM for CoreExplicitRecoveryVM {
@@ -205,6 +194,9 @@ impl ExplicitRecoveryVM for CoreExplicitRecoveryVM {
     }
 
     fn notify_input(&mut self, buffer: Bytes) {
+        if matches!(self.last_transition, Ok(State::Closed) | Err(_)) {
+            return;
+        }
         self.decoder.push(buffer);
         loop {
             match self.decoder.consume_next() {
@@ -228,6 +220,15 @@ impl ExplicitRecoveryVM for CoreExplicitRecoveryVM {
 
     fn notify_input_closed(&mut self) {
         self.context.input_is_closed = true;
+        if matches!(self.last_transition, Ok(State::Closed) | Err(_)) {
+            return;
+        }
+        if self.decoder.has_buffered_data() {
+            let _ = self.do_transition(HitError(errors::protocol_violation(
+                "The input was closed with a truncated message in the buffer",
+            )));
+            return;
+        }
         let _ = self.do_transition(NotifyInputClosed);
     }
 
@@ -321,9 +322,8 @@ impl ExplicitRecoveryVM for CoreExplicitRecoveryVM {
         options: ActionOptions,
     ) -> VMResult<CallHandle> {
         self.verify_target(&target)?;
-        let invoke_time = self.invoke_time(invoke_at)?;
         let (invocation_id_notification_handle, result) =
-            self.do_transition(CmdCall(target, input, invoke_time, options, true))?;
+            self.do_transition(CmdCall(target, input, invoke_at, options, true))?;
         Ok(CallHandle {
             invocation_id_notification_handle,
             call_notification_handle: result.expect("the call asked for its result"),
@@ -338,9 +338,8 @@ impl ExplicitRecoveryVM for CoreExplicitRecoveryVM {
         options: ActionOptions,
     ) -> VMResult<SendHandle> {
         self.verify_target(&target)?;
-        let invoke_time = self.invoke_time(invoke_at)?;
         let (invocation_id_notification_handle, _) =
-            self.do_transition(CmdCall(target, input, invoke_time, options, false))?;
+            self.do_transition(CmdCall(target, input, invoke_at, options, false))?;
         Ok(SendHandle {
             invocation_id_notification_handle,
         })
@@ -355,10 +354,20 @@ impl ExplicitRecoveryVM for CoreExplicitRecoveryVM {
             AttachInvocationTarget::InvocationId(id) => invocation_id::check(id),
             AttachInvocationTarget::WorkflowId {
                 scope: Some(scope), ..
-            }
-            | AttachInvocationTarget::IdempotencyId {
-                scope: Some(scope), ..
             } => check_scope(scope),
+            AttachInvocationTarget::IdempotencyId {
+                idempotency_key,
+                scope,
+                ..
+            } => {
+                if idempotency_key.is_empty() {
+                    Err("the idempotency key is empty".to_owned())
+                } else if let Some(scope) = scope {
+                    check_scope(scope)
+                } else {
+                    Ok(())
+                }
+            }
             _ => Ok(()),
         };
         self.check_input(false, check)?;
@@ -439,6 +448,9 @@ impl ExplicitRecoveryVM for CoreExplicitRecoveryVM {
     }
 
     fn notify_error(&mut self, error: Error) {
+        if matches!(self.last_transition, Ok(State::Closed) | Err(_)) {
+            return;
+        }
         let _ = self.do_transition(HitError(error));
     }
 

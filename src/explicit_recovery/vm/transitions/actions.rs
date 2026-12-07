@@ -15,10 +15,12 @@ use crate::service_protocol::explicit_recovery::messages::{
     SendSignalActionMessage, SetStateActionMessage, SpanEndActionMessage, SpanStartActionMessage,
     WorkflowTarget,
 };
+use crate::vm::errors::OutOfBoundsDuration;
 use crate::{
     AttachInvocationTarget, Error, Header, NonEmptyValue, NotificationHandle, Target, Value,
 };
 use bytes::Bytes;
+use std::time::Duration;
 
 // --- Input
 
@@ -75,23 +77,23 @@ impl TransitionAndReturn<Context, CmdStateGet> for State {
             return Err(self.as_unexpected_state("CmdStateGet"));
         };
         check_scope(context.expect_start_info(), scope)?;
+        let RecordFields {
+            name,
+            parent_span_id,
+            record,
+        } = record_fields(options, &attempt.spans)?;
 
         let handle = match attempt.local_state.get(scope, &key) {
             // Known here: answered without asking, which G6 makes sound.
             LocalGet::Value(value) => attempt
                 .async_results
-                .create_resolved_handle(Value::Success(value)),
-            LocalGet::Absent => attempt.async_results.create_resolved_handle(Value::Void),
+                .create_resolved_handle(Value::Success(value))?,
+            LocalGet::Absent => attempt.async_results.create_resolved_handle(Value::Void)?,
             LocalGet::Unknown => {
-                let RecordFields {
-                    name,
-                    parent_span_id,
-                    record,
-                } = record_fields(options, &attempt.spans)?;
                 let result_id = context.ids.next_result_id()?;
                 let handle = attempt
                     .async_results
-                    .create_handle(result_id, Expect::ValueOrVoid);
+                    .create_handle(result_id, Expect::ValueOrVoid)?;
                 context.output.send(&GetStateActionMessage {
                     scope: messages::StateScope::from(scope) as i32,
                     key: Bytes::from(key),
@@ -121,21 +123,21 @@ impl TransitionAndReturn<Context, CmdStateGetKeys> for State {
             return Err(self.as_unexpected_state("CmdStateGetKeys"));
         };
         check_scope(context.expect_start_info(), scope)?;
+        let RecordFields {
+            name,
+            parent_span_id,
+            record,
+        } = record_fields(options, &attempt.spans)?;
 
         let handle = match attempt.local_state.get_keys(scope) {
             LocalGetKeys::Keys(keys) => attempt
                 .async_results
-                .create_resolved_handle(Value::StateKeys(keys)),
+                .create_resolved_handle(Value::StateKeys(keys))?,
             LocalGetKeys::Unknown => {
-                let RecordFields {
-                    name,
-                    parent_span_id,
-                    record,
-                } = record_fields(options, &attempt.spans)?;
                 let result_id = context.ids.next_result_id()?;
                 let handle = attempt
                     .async_results
-                    .create_handle(result_id, Expect::StateKeys);
+                    .create_handle(result_id, Expect::StateKeys)?;
                 context.output.send(&GetStateKeysActionMessage {
                     scope: messages::StateScope::from(scope) as i32,
                     result_id: result_id.get(),
@@ -266,8 +268,8 @@ impl TransitionAndReturn<Context, CmdStateClearAll> for State {
 pub(crate) struct CmdCall(
     pub(crate) Target,
     pub(crate) Bytes,
-    /// Invoke time, in milliseconds since the UNIX epoch; 0: as soon as possible.
-    pub(crate) u64,
+    /// Invoke time, as time since the UNIX epoch; `None`: as soon as possible.
+    pub(crate) Option<Duration>,
     pub(crate) ActionOptions,
     pub(crate) bool,
 );
@@ -279,9 +281,11 @@ impl TransitionAndReturn<Context, CmdCall> for State {
     fn transition_and_return(
         mut self,
         context: &mut Context,
-        CmdCall(target, input, invoke_time, options, want_result): CmdCall,
+        CmdCall(target, input, invoke_at, options, want_result): CmdCall,
     ) -> Result<(Self, Self::Output), Error> {
         let mut writing = self.writing(context, "CmdCall")?;
+        let invoke_time = u64::try_from(invoke_at.unwrap_or_default().as_millis())
+            .map_err(|e| Error::from(OutOfBoundsDuration("invoke time", e)))?;
         let RecordFields {
             name,
             parent_span_id,
@@ -337,7 +341,7 @@ impl TransitionAndReturn<Context, CmdAttachInvocation> for State {
         let result_id = context.ids.next_result_id()?;
         let handle = attempt
             .async_results
-            .create_handle(result_id, Expect::ValueOrFailure);
+            .create_handle(result_id, Expect::ValueOrFailure)?;
         context.output.send(&AttachInvocationActionMessage {
             target: Some(match target {
                 AttachInvocationTarget::InvocationId(id) => {
@@ -426,7 +430,7 @@ impl TransitionAndReturn<Context, CmdSignalRead> for State {
         let result_id = context.ids.next_result_id()?;
         let handle = attempt
             .async_results
-            .create_handle(result_id, Expect::VoidValueOrFailure);
+            .create_handle(result_id, Expect::VoidValueOrFailure)?;
         context.output.send(&ReadSignalActionMessage {
             signal_name,
             signal_index,
@@ -504,7 +508,9 @@ impl TransitionAndReturn<Context, CmdFlush> for State {
             record,
         } = record_fields(options, &attempt.spans)?;
         let result_id = context.ids.next_result_id()?;
-        let handle = attempt.async_results.create_handle(result_id, Expect::Void);
+        let handle = attempt
+            .async_results
+            .create_handle(result_id, Expect::Void)?;
         context.output.send(&FlushActionMessage {
             result_id: result_id.get(),
             name,
@@ -533,7 +539,7 @@ impl TransitionAndReturn<Context, SpanStart> for State {
             parent_span: parent,
             ..Default::default()
         })?;
-        let span_id = writing.ids.next_span_id();
+        let span_id = writing.ids.next_span_id()?;
         writing.send_span(
             SpanOp::Start(span_id),
             SpanStartActionMessage {

@@ -101,6 +101,9 @@ pub(crate) struct Written {
     pub pages: Changes,
     /// `size` was set, rather than grown by writes.
     pub sized: bool,
+    /// Fewest pages the file had during this mutation if shrunk via `set_len`:
+    /// any page in `cut..final_end` not later written becomes a hole.
+    pub cut: Option<u64>,
 }
 
 impl Written {
@@ -110,6 +113,21 @@ impl Written {
             true => self.size,
             false => self.size.max(current),
         }
+    }
+
+    /// Pages cut by an earlier `set_len` in this mutation that lie below both
+    /// `current` and the final size, and thus need explicit `None` holes
+    /// (unless overwritten in `self.pages`) because `FileState::apply` only
+    /// cuts pages at or past the final size.
+    pub(super) fn cut_holes(&self, current: u64) -> Range<u64> {
+        let Some(cut) = self.cut else {
+            return 0..0;
+        };
+        let end = self
+            .size_after(current)
+            .div_ceil(PAGE)
+            .min(current.div_ceil(PAGE));
+        cut..end.max(cut)
     }
 }
 
@@ -204,11 +222,13 @@ pub(crate) struct FileState {
 impl Clone for FileState {
     /// The chains keep their images in the clone, and so the count.
     fn clone(&self) -> Self {
+        let pages = self.pages.clone();
+        let kept = pages.values().filter(|chain| chain.kept()).count();
         Self {
             size: self.size,
-            pages: self.pages.clone(),
+            pages,
             cut: self.cut,
-            memoed: AtomicUsize::new(self.memoed.load(Ordering::Relaxed)),
+            memoed: AtomicUsize::new(kept),
         }
     }
 }
@@ -872,32 +892,46 @@ impl Snapshot {
     /// The range, or with `block` the block, `at` of a pack: fetched (through
     /// the cache), once for every read of this state that awaits it.
     async fn fetch(&self, at: Location, block: bool) -> io::Result<Bytes> {
-        let fetch = {
-            let mut fetching = self.fetching.lock().unwrap();
-            if let Some(fetch) = fetching.get(&at).and_then(WeakShared::upgrade) {
-                fetch
-            } else {
-                let tiered = self.tiered.clone();
-                let fetch: Fetch = async move {
-                    let value = match block {
-                        true => tiered.get_block(at.pack, at.offset / at.len).await,
-                        false => tiered.get(at.pack, at.range()).await,
-                    };
-                    value.map_err(Arc::new)
-                }
-                .boxed()
-                .shared();
-                fetching.insert(at, fetch.downgrade().expect("not polled yet"));
-                fetch
-            }
-        };
-        let value = fetch.await;
-        // Gone once no read awaits it, unless a newer fetch took its place.
-        let mut fetching = self.fetching.lock().unwrap();
-        if (fetching.get(&at)).is_some_and(|fetch| fetch.upgrade().is_none()) {
-            fetching.remove(&at);
+        // Declared before `fetch` so it drops after `fetch` (including on
+        // cancellation), removing the weak entry once no reader holds it.
+        struct CleanFetch<'a> {
+            fetching: &'a Mutex<Fetching>,
+            at: Location,
         }
-        drop(fetching);
+        impl Drop for CleanFetch<'_> {
+            fn drop(&mut self) {
+                let mut fetching = self.fetching.lock().unwrap();
+                if (fetching.get(&self.at)).is_some_and(|fetch| fetch.upgrade().is_none()) {
+                    fetching.remove(&self.at);
+                }
+            }
+        }
+        let _clean = CleanFetch {
+            fetching: &self.fetching,
+            at,
+        };
+        let value = {
+            let fetch = {
+                let mut fetching = self.fetching.lock().unwrap();
+                if let Some(fetch) = fetching.get(&at).and_then(WeakShared::upgrade) {
+                    fetch
+                } else {
+                    let tiered = self.tiered.clone();
+                    let fetch: Fetch = async move {
+                        let value = match block {
+                            true => tiered.get_block(at.pack, at.offset / at.len).await,
+                            false => tiered.get(at.pack, at.range()).await,
+                        };
+                        value.map_err(Arc::new)
+                    }
+                    .boxed()
+                    .shared();
+                    fetching.insert(at, fetch.downgrade().expect("not polled yet"));
+                    fetch
+                }
+            };
+            fetch.await
+        };
         value.map_err(|error| io::Error::new(error.kind(), error.to_string()))
     }
 
@@ -933,15 +967,42 @@ impl Snapshot {
         }
         // Its tail entry must decode: refused here, before anything is
         // written, is a mutation whose entry could pass the limit (a page
-        // compresses to at most its bytes and 128 more).
+        // compresses to at most its bytes and 128 more; a hole is a varint
+        // delta and a zero length, at most 16 bytes).
         let named = |name: &String| name.len() + 64;
-        let bound: usize =
-            (records.iter())
-                .map(|(name, value)| named(name) + value.len())
-                .chain((writes.iter()).map(|(name, written)| {
-                    named(name) + written.pages.len() * (PAGE as usize + 144)
-                }))
-                .sum();
+        let mut bound: usize = 0;
+        for (name, value) in records {
+            bound = bound
+                .saturating_add(named(name))
+                .saturating_add(value.len());
+        }
+        for (name, written) in writes {
+            let current = self.file_size(name);
+            let final_end = written.size_after(current).div_ceil(PAGE);
+            let holes = written.cut_holes(current);
+            let mut page_bytes: usize = 0;
+            let mut covered_cut_holes: u64 = 0;
+            for (&page, image) in &written.pages {
+                if page >= final_end {
+                    continue;
+                }
+                page_bytes = page_bytes.saturating_add(match image {
+                    Some(_) => PAGE as usize + 144,
+                    None => 16,
+                });
+                if holes.contains(&page) {
+                    covered_cut_holes += 1;
+                }
+            }
+            let extra_holes = (holes.end - holes.start).saturating_sub(covered_cut_holes);
+            let extra_bytes = usize::try_from(extra_holes)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(16);
+            bound = bound
+                .saturating_add(named(name))
+                .saturating_add(page_bytes)
+                .saturating_add(extra_bytes);
+        }
         if bound > MAX_DECODED {
             return refuse(format!(
                 "a mutation of up to {bound} bytes exceeds the {MAX_DECODED} a flush stores"
@@ -965,7 +1026,9 @@ impl Snapshot {
         });
         writes.retain(|name, written| {
             let current = self.file_size(name);
-            !written.pages.is_empty() || written.size_after(current) != current
+            !written.pages.is_empty()
+                || written.size_after(current) != current
+                || !written.cut_holes(current).is_empty()
         });
         !(writes.is_empty() && records.is_empty())
     }
@@ -1030,10 +1093,19 @@ impl Snapshot {
         let mut seeds: Vec<(String, u64, Page)> = Vec::new();
         for (name, written) in writes {
             let held = self.durable.files.get(&name);
-            let size = written.size_after(held.map_or(0, |file| file.size));
-            // A page past the end is a hole.
-            let written: Vec<(u64, Option<Page>)> = (written.pages.into_iter())
-                .map(|(page, image)| (page, image.filter(|_| page * PAGE < size)))
+            let current = held.map_or(0, |file| file.size);
+            let size = written.size_after(current);
+            let cut_holes = written.cut_holes(current);
+            let mut merged = written.pages;
+            for page in cut_holes {
+                merged.entry(page).or_insert(None);
+            }
+            // Pages at or past the final size are already dropped by `FileState::apply`
+            // on a shrink, and unreadable past the end otherwise.
+            let final_end = size.div_ceil(PAGE);
+            let written: Vec<(u64, Option<Page>)> = merged
+                .into_iter()
+                .filter(|(page, _)| *page < final_end)
                 .collect();
             // Each page against the page as the state holds it now: its
             // change, as the next in its chain.

@@ -86,8 +86,9 @@ impl_groupable!(
 /// The message with its header: its type, 16 reserved bits (zero), its length.
 pub(crate) fn encode<M: RestateMessage>(msg: &M) -> Bytes {
     let len = msg.encoded_len();
+    let len_u32 = u32::try_from(len).expect("protocol message exceeds u32::MAX bytes");
     let mut buf = BytesMut::with_capacity(8 + len);
-    buf.put_u64(MessageHeader::new_plain(M::ty(), len as u32).into());
+    buf.put_u64(MessageHeader::new_plain(M::ty(), len_u32).into());
     msg.encode(&mut buf)
         .expect("the buffer has the size prost computed");
     buf.freeze()
@@ -118,7 +119,7 @@ impl From<crate::TerminalFailure> for Failure {
 impl From<Failure> for crate::TerminalFailure {
     fn from(value: Failure) -> Self {
         Self {
-            code: value.code as u16,
+            code: u16::try_from(value.code).unwrap_or(crate::vm::errors::codes::INTERNAL.code()),
             message: value.message,
             metadata: value
                 .metadata
@@ -147,21 +148,23 @@ impl From<crate::Header> for Header {
     }
 }
 
-impl From<result_notification_message::Result> for crate::Value {
-    fn from(value: result_notification_message::Result) -> Self {
+impl TryFrom<result_notification_message::Result> for crate::Value {
+    type Error = std::string::FromUtf8Error;
+
+    fn try_from(value: result_notification_message::Result) -> Result<Self, Self::Error> {
         use result_notification_message::Result;
-        match value {
+        Ok(match value {
             Result::Void(_) => crate::Value::Void,
             Result::Value(v) => crate::Value::Success(v.content),
             Result::Failure(f) => crate::Value::Failure(f.into()),
             Result::InvocationId(id) => crate::Value::InvocationId(id),
             Result::StateKeys(sk) => crate::Value::StateKeys(
                 sk.keys
-                    .iter()
-                    .map(|b| String::from_utf8_lossy(b).to_string())
-                    .collect(),
+                    .into_iter()
+                    .map(|b| String::from_utf8(b.to_vec()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
             ),
-        }
+        })
     }
 }
 
@@ -188,9 +191,13 @@ impl From<&Error> for ErrorMessage {
             related_action_type: None,
             related_action_name: None,
             related_result_id: None,
-            next_retry_delay: value
-                .next_retry_delay
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            next_retry_delay: matches!(
+                value.behavior,
+                crate::service_protocol::messages::ErrorBehavior::Retry
+            )
+            .then_some(value.next_retry_delay)
+            .flatten()
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             behavior: ErrorBehavior::from(value.behavior) as i32,
             metadata: value
                 .metadata

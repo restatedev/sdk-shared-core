@@ -86,3 +86,24 @@ pub(crate) fn result_ids_exhausted() -> Error {
         "The invocation used every result id: no further action can have a result",
     )
 }
+
+pub(crate) fn span_ids_exhausted() -> Error {
+    Error::new(
+        codes::INTERNAL,
+        "The attempt used every span id: no further span can be started",
+    )
+}
+
+pub(crate) fn notification_handles_exhausted() -> Error {
+    Error::new(
+        codes::INTERNAL,
+        "The attempt used every notification handle: no further handle can be allocated",
+    )
+}
+
+pub(crate) fn unexpected_state(state: &'static str, event: String) -> Error {
+    Error::new(
+        codes::INTERNAL,
+        format!("Unexpected state '{state:?}' when invoking '{event:?}'"),
+    )
+}

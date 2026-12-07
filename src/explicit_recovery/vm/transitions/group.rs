@@ -121,10 +121,14 @@ impl Writing<'_> {
     /// A result id and its handle, for a result the action always has.
     pub(super) fn result(&mut self, expect: Expect) -> Result<(u32, NotificationHandle), Error> {
         let result_id = self.ids.next_result_id()?;
-        let handle = self.async_results.create_handle(result_id, expect);
-        if let Some(group) = &mut self.group {
-            group.handles.push(handle);
-        }
+        let handle = match &mut self.group {
+            Some(group) => {
+                let handle = self.async_results.allocate_handle()?;
+                group.pending_results.push((result_id, handle, expect));
+                handle
+            }
+            None => self.async_results.create_handle(result_id, expect)?,
+        };
         Ok((result_id.get(), handle))
     }
 
@@ -200,7 +204,9 @@ impl TransitionAndReturn<Context, AtomicGroupEnd> for State {
         // The group's id comes after those of the actions in it.
         let (result_id, handle) = if want_result {
             let result_id = context.ids.next_result_id()?;
-            let handle = attempt.async_results.create_handle(result_id, Expect::Void);
+            let handle = attempt
+                .async_results
+                .create_handle(result_id, Expect::Void)?;
             (result_id.get(), Some(handle))
         } else {
             (0, None)
@@ -218,6 +224,11 @@ impl TransitionAndReturn<Context, AtomicGroupEnd> for State {
                 });
             }
         } else {
+            for (result_id, handle, expect) in group.pending_results {
+                attempt
+                    .async_results
+                    .register_pending(result_id, handle, expect);
+            }
             // Sent: from now on the attempt's own reads see what the group changes.
             for op in group.state_ops {
                 attempt
@@ -248,11 +259,13 @@ impl TransitionAndReturn<Context, AtomicGroupAbort> for State {
         _: AtomicGroupAbort,
     ) -> Result<(Self, Self::Output), Error> {
         match self {
-            State::InAtomicGroup(mut attempt, group) => {
-                for handle in &group.handles {
-                    attempt.async_results.forget(*handle);
-                }
-                Ok((State::Running(attempt), group.handles))
+            State::InAtomicGroup(attempt, group) => {
+                let handles = group
+                    .pending_results
+                    .into_iter()
+                    .map(|(_, handle, _)| handle)
+                    .collect();
+                Ok((State::Running(attempt), handles))
             }
             State::Running(_) => Err(no_open_atomic_group("AtomicGroupAbort")),
             s => Err(s.as_unexpected_state("AtomicGroupAbort")),

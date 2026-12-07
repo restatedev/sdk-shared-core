@@ -578,8 +578,14 @@ impl KvIo {
             let first = len.div_ceil(BLOCK_SIZE as u64);
             let last = old_size.div_ceil(BLOCK_SIZE as u64);
             let mut private = self.private.lock().unwrap();
-            for index in first..last {
-                private.dirty.insert((file, index), None);
+            if file == WAL {
+                private
+                    .dirty
+                    .retain(|&(f, index), _| f != WAL || index < first);
+            } else {
+                for index in first..last {
+                    private.dirty.insert((file, index), None);
+                }
             }
         }
         self.private.lock().unwrap().sizes[file] = len;
@@ -746,13 +752,28 @@ impl KvIo {
         // synchronously, as many as its page size takes.
         if let Some(first) = flushed.get(&0) {
             let first = first.clone().unwrap_or_else(zero);
+            let needed = header_blocks(&first) as usize;
             let old = std::mem::take(&mut private.header);
-            private.header = (0..header_blocks(&first))
-                .map(|index| match flushed.get(&index) {
-                    Some(block) => block.clone().unwrap_or_else(zero),
-                    None => old.get(index as usize).cloned().unwrap_or_else(zero),
-                })
-                .collect();
+            let mut header = Vec::with_capacity(needed);
+            for index in 0..needed as u64 {
+                if let Some(block) = flushed.get(&index) {
+                    header.push(block.clone().unwrap_or_else(zero));
+                } else if let Some(existing) = old.get(index as usize) {
+                    header.push(existing.clone());
+                } else {
+                    // `header_blocks` grew and a trailing header block was not in
+                    // `flushed`: keep only the valid prefix so missing blocks are
+                    // read from the file instead of cached as zeros.
+                    break;
+                }
+            }
+            private.header = header;
+        } else {
+            for (index, slot) in private.header.iter_mut().enumerate() {
+                if let Some(block) = flushed.get(&(index as u64)) {
+                    *slot = block.clone().unwrap_or_else(zero);
+                }
+            }
         }
     }
 }
