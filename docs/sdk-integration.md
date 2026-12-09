@@ -243,6 +243,14 @@ through `do_progress`, so after calling `ephemeral_state_get` the SDK must make 
 wakes up: signal the external progress channel, so the loop polls the VM again, and flushes the output
 before waiting again.
 
+`ephemeral_get_request_claims()` (feature `REQUEST_CLAIMS`, see [Bootstrapping](#2--bootstrapping-initial-input-loop)) requests a freshly signed JWT carrying the request claims of the
+invocation, e.g. to implement `await ctx.request.claims()`. The VM always writes a
+`GetRequestClaimsEphemeralCommandMessage` to the output, and the notification is either `Value::Jwt` with the
+JWT (compact serialization) or `Value::Failure`. The JWT is attempt scoped, the same as the attempt
+headers, so this can be used anywhere in the handler, also outside run closures. If the attempt doesn't
+support the feature (the runtime lists the features it supports and has enabled in the start message),
+the call fails the attempt with `573 UNSUPPORTED_FEATURE`, naming the feature in the error metadata.
+
 If the input stream closes while an ephemeral command is in flight, `do_progress` fails with a retryable error
 rather than suspending: the notification can't arrive anymore, and it can't be recovered on resume because it is not recorded.
 

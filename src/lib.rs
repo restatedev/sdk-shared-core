@@ -227,6 +227,8 @@ pub enum Value {
     StateKeys(Vec<String>),
     /// Only returned for get_call_invocation_id
     InvocationId(String),
+    /// Only returned for ephemeral_get_request_claims: the signed JWT, in compact serialization.
+    Jwt(String),
 }
 
 /// Terminal failure
@@ -451,7 +453,7 @@ pub enum AwaitResponse {
     ExecuteRun(NotificationHandle),
     /// Returned only when [ImplicitCancellationOption::Enabled].
     CancelSignalReceived,
-    /// The notification of an ephemeral command is ready, see [VM::ephemeral_state_get].
+    /// The notification of an ephemeral command is ready, see [VM::ephemeral_state_get] and [VM::ephemeral_get_request_claims].
     ///
     /// This takes precedence over any other response.
     /// The SDK should take the notification using [VM::take_ephemeral_notification], complete the related SDK promise,
@@ -534,12 +536,25 @@ pub trait VM: Sized {
     ///
     /// Because the result is not recorded, the SDK should use it only in contexts where its usage is recorded otherwise, e.g. within a `ctx.run`.
     ///
-    /// This operation is allowed only in the processing phase, and requires protocol V8.
+    /// This operation is allowed both in the replaying and the processing phase, and requires protocol V8.
     fn ephemeral_state_get(&mut self, key: String) -> VMResult<EphemeralCompletionId>;
 
-    /// Take the notification of an ephemeral command, see [VM::ephemeral_state_get].
+    /// Ephemeral command to get a freshly signed JWT carrying the request claims of this invocation:
+    /// neither the command nor its notification are recorded in the journal.
     ///
-    /// Returns [Value::Void] when the state is empty, [Value::Success] otherwise.
+    /// Every call requests a new JWT to the runtime. The result is made available through [VM::do_await],
+    /// returning [AwaitResponse::EphemeralNotificationReady] with the returned id. Then the SDK should take the JWT with [VM::take_ephemeral_notification].
+    ///
+    /// The JWT is attempt scoped, the same as the attempt headers.
+    /// This operation is allowed both in the replaying and the processing phase.
+    /// It requires a bidirectional stream with the runtime (not available in request/response mode),
+    /// and the runtime must support the feature `REQUEST_CLAIMS`: when it doesn't, the attempt fails with `573 UNSUPPORTED_FEATURE`.
+    fn ephemeral_get_request_claims(&mut self) -> VMResult<EphemeralCompletionId>;
+
+    /// Take the notification of an ephemeral command, see [VM::ephemeral_state_get] and [VM::ephemeral_get_request_claims].
+    ///
+    /// For [VM::ephemeral_state_get], returns [Value::Void] when the state is empty, [Value::Success] otherwise.
+    /// For [VM::ephemeral_get_request_claims], returns [Value::Jwt], or [Value::Failure].
     /// Returns `None` if the notification is not ready yet, or it was already taken.
     fn take_ephemeral_notification(
         &mut self,

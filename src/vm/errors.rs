@@ -1,6 +1,6 @@
 use crate::error::NotificationMetadata;
 use crate::fmt::{display_closed_error, DiffFormatter};
-use crate::service_protocol::messages::{CommandMessageHeaderDiff, RestateMessage};
+use crate::service_protocol::messages::{CommandMessageHeaderDiff, Feature, RestateMessage};
 use crate::service_protocol::{
     CompletionId, ContentTypeError, DecodingError, MessageType, NotificationId,
 };
@@ -132,21 +132,27 @@ well_known_errors! {
         codes::PROTOCOL_VIOLATION,
         "Unexpected empty result variant for get state ephemeral notification."
     ),
+    empty_get_request_claims_ephemeral_notification => (
+        codes::PROTOCOL_VIOLATION,
+        "Unexpected empty result variant for get request claims ephemeral notification."
+    ),
     input_closed_while_waiting_ephemeral_notifications => (
         codes::INTERNAL,
-        "The input stream was closed while waiting for the result of a get state not recorded in the journal. Getting state without recording it in the journal requires a bidirectional stream between Restate and the service (not available in request/response mode, e.g. AWS Lambda), unless the state value is available in the eager state sent by Restate."
+        "The input stream was closed while waiting for the result of an operation not recorded in the journal (get state without recording it in the journal, or get request claims). These operations require a bidirectional stream between Restate and the service (not available in request/response mode, e.g. AWS Lambda), unless, for get state, the state value is available in the eager state sent by Restate."
     ),
-    /// Ephemeral commands should really only be executed within ctx.run, so this is a "proxy safeguard" for that, because ctx.run
-    /// are really only started when we're processing (just track AwaitResponse::ExecuteRun usages)
-    ephemeral_command_during_replay => (
-        codes::JOURNAL_MISMATCH,
-        "Cannot execute ephemeral commands (e.g. get state without recording it in the journal) during replay, as their result might differ from the original execution. Ephemeral commands can be used only while processing new journal entries, e.g. within a ctx.run closure. This usually means the code uses them outside a ctx.run closure, or the code was changed."
+    get_request_claims_with_closed_input => (
+        codes::INTERNAL,
+        "Cannot get the request claims: the input stream is closed, thus Restate cannot answer the request. Getting the request claims requires a bidirectional stream between Restate and the service (not available in request/response mode, e.g. AWS Lambda)."
     ),
 }
 
 /// The error of a handler that needs features the attempt does not support (code 573): they are
 /// named in its metadata, under `restate.missing_features`, as their numbers separated by commas.
-/// Shared with the explicit recovery protocol.
+pub(crate) fn missing_features(features: &[Feature]) -> Error {
+    missing_feature_numbers(features.iter().map(|f| i32::from(*f).to_string()))
+}
+
+/// [missing_features], from the feature numbers. Shared with the explicit recovery protocol.
 pub(crate) fn missing_feature_numbers(numbers: impl Iterator<Item = String>) -> Error {
     let numbers = numbers.collect::<Vec<_>>().join(",");
     Error::new(

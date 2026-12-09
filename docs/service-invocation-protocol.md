@@ -449,13 +449,16 @@ that is scoped to the current attempt (starting from 1) and independent of compl
 Because their result is not recorded, the SDK MUST only use it in a context where its effect is recorded
 otherwise, typically within a `ctx.run` closure whose result is then journaled.
 
-| Ephemeral command                 | Ephemeral notification                 | Description                                                  |
-|-----------------------------------|----------------------------------------|--------------------------------------------------------------|
-| `GetStateEphemeralCommandMessage` | `GetStateEphemeralNotificationMessage` | Read the current value of a state key (`void` if not found). |
+| Ephemeral command                         | Ephemeral notification                         | Requires                  | Description                                                                                  |
+|-------------------------------------------|------------------------------------------------|---------------------------|----------------------------------------------------------------------------------------------|
+| `GetStateEphemeralCommandMessage`         | `GetStateEphemeralNotificationMessage`         | V8                        | Read the current value of a state key (`void` if not found).                                 |
+| `GetRequestClaimsEphemeralCommandMessage` | `GetRequestClaimsEphemeralNotificationMessage` | Feature `REQUEST_CLAIMS`  | Get a freshly signed JWT carrying the request claims of the invocation (`jwt` or `failure`). |
 
 Rules:
 
-- The SDK sends ephemeral commands only in the PROCESSING phase.
+- The SDK can send ephemeral commands both in the REPLAYING and PROCESSING phases.
+- The runtime signs a new JWT for every `GetRequestClaimsEphemeralCommandMessage`. The JWT is attempt scoped, the
+  same as the attempt headers, so it's not expected to be the same across attempts.
 - The runtime can answer only while the request stream is open, so ephemeral commands are not
   available in request/response mode. The SDK MUST NOT wait for an ephemeral notification once the input stream is
   closed. Suspending does not help either, as the notification is not recorded, so the SDK fails the attempt with a

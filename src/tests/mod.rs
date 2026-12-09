@@ -1,5 +1,6 @@
 mod async_result;
 mod calls;
+mod ephemeral_get_request_claims;
 mod ephemeral_state_get;
 mod explicit_recovery;
 mod failures;

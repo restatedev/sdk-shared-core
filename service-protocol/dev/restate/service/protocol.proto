@@ -66,6 +66,9 @@ enum ServiceProtocolVersion {
 // the runtime lists the features it supports and has enabled.
 enum Feature {
   FEATURE_UNSPECIFIED = 0;
+  // Ephemeral command to get the request claims: GetRequestClaimsEphemeralCommandMessage
+  // and GetRequestClaimsEphemeralNotificationMessage.
+  REQUEST_CLAIMS = 1;
 }
 
 // --- Core frames ---
@@ -307,6 +310,8 @@ message ProposeRunCompletionAckMessage {
 //
 // Ephemeral commands use the message types 0x0200 - 0x02FF, ephemeral notifications 0x0300 - 0x03FF.
 //
+// The SDK can send ephemeral commands both while replaying and while processing.
+//
 // The server can send ephemeral notifications only while the request stream is open,
 // so ephemeral commands are not available in request/response mode.
 // If the request stream gets closed while an ephemeral command is in-flight,
@@ -333,6 +338,31 @@ message GetStateEphemeralNotificationMessage {
   }
 }
 
+// Ephemeral command to get a freshly signed JWT carrying the request claims of this invocation
+// (service, handler, key, invocation id, and the claims attached by the caller).
+// The runtime issues a new JWT for every command.
+//
+// Requires the feature REQUEST_CLAIMS.
+//
+// Type: 0x0200 + 1
+message GetRequestClaimsEphemeralCommandMessage {
+  uint32 ephemeral_completion_id = 1;
+}
+
+// Notification of GetRequestClaimsEphemeralCommandMessage.
+//
+// Requires the feature REQUEST_CLAIMS.
+//
+// Type: 0x0300 + 1
+message GetRequestClaimsEphemeralNotificationMessage {
+  uint32 ephemeral_completion_id = 1;
+  oneof result {
+    // The signed JWT, in compact serialization.
+    string jwt = 18;
+    Failure failure = 6;
+  }
+}
+
 // --- Commands and Notifications ---
 
 // The Journal is modelled as commands and notifications.
@@ -346,7 +376,7 @@ message GetStateEphemeralNotificationMessage {
 // A notification message follows the following duck-type:
 //
 message NotificationTemplate {
-  reserved 12;
+  reserved 12 /* name */, 18 /* jwt */;
 
   oneof id {
     uint32 completion_id = 1;

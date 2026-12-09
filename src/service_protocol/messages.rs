@@ -92,6 +92,8 @@ impl_message_traits!(AwaitingOn: core);
 impl_message_traits!(ProposeRunCompletionAck: core);
 impl_message_traits!(GetStateEphemeralCommand: core);
 impl_message_traits!(GetStateEphemeralNotification: core);
+impl_message_traits!(GetRequestClaimsEphemeralCommand: core);
+impl_message_traits!(GetRequestClaimsEphemeralNotification: core);
 
 /// Encodes the wrapped message with the provided flags
 pub(crate) struct WithFlags<'a, M>(pub(crate) &'a M, pub(crate) &'a [MessageFlags]);

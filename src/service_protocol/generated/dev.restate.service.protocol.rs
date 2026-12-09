@@ -251,6 +251,50 @@ pub mod get_state_ephemeral_notification_message {
         Value(super::Value),
     }
 }
+/// Ephemeral command to get a freshly signed JWT carrying the request claims of this invocation
+/// (service, handler, key, invocation id, and the claims attached by the caller).
+/// The runtime issues a new JWT for every command.
+///
+/// Requires the feature REQUEST_CLAIMS.
+///
+/// Type: 0x0200 + 1
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetRequestClaimsEphemeralCommandMessage {
+    #[prost(uint32, tag = "1")]
+    pub ephemeral_completion_id: u32,
+}
+/// Notification of GetRequestClaimsEphemeralCommandMessage.
+///
+/// Requires the feature REQUEST_CLAIMS.
+///
+/// Type: 0x0300 + 1
+#[allow(dead_code)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetRequestClaimsEphemeralNotificationMessage {
+    #[prost(uint32, tag = "1")]
+    pub ephemeral_completion_id: u32,
+    #[prost(
+        oneof = "get_request_claims_ephemeral_notification_message::Result",
+        tags = "18, 6"
+    )]
+    pub result: ::core::option::Option<
+        get_request_claims_ephemeral_notification_message::Result,
+    >,
+}
+/// Nested message and enum types in `GetRequestClaimsEphemeralNotificationMessage`.
+pub mod get_request_claims_ephemeral_notification_message {
+    #[allow(dead_code)]
+    #[allow(clippy::enum_variant_names)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        /// The signed JWT, in compact serialization.
+        #[prost(string, tag = "18")]
+        Jwt(::prost::alloc::string::String),
+        #[prost(message, tag = "6")]
+        Failure(super::Failure),
+    }
+}
 /// A notification message follows the following duck-type:
 ///
 #[allow(dead_code)]
@@ -1152,6 +1196,9 @@ impl ServiceProtocolVersion {
 #[repr(i32)]
 pub enum Feature {
     Unspecified = 0,
+    /// Ephemeral command to get the request claims: GetRequestClaimsEphemeralCommandMessage
+    /// and GetRequestClaimsEphemeralNotificationMessage.
+    RequestClaims = 1,
 }
 impl Feature {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1161,12 +1208,14 @@ impl Feature {
     pub fn as_str_name(&self) -> &'static str {
         match self {
             Self::Unspecified => "FEATURE_UNSPECIFIED",
+            Self::RequestClaims => "REQUEST_CLAIMS",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
     pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
         match value {
             "FEATURE_UNSPECIFIED" => Some(Self::Unspecified),
+            "REQUEST_CLAIMS" => Some(Self::RequestClaims),
             _ => None,
         }
     }

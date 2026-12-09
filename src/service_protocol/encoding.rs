@@ -115,6 +115,8 @@ impl RawMessage {
             ProposeRunCompletionAck,
             GetStateEphemeralCommand,
             GetStateEphemeralNotification,
+            GetRequestClaimsEphemeralCommand,
+            GetRequestClaimsEphemeralNotification,
             InputCommand,
             OutputCommand,
             GetLazyStateCommand,
