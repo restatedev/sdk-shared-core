@@ -14,16 +14,7 @@ pub(crate) fn attempt_shut_down() -> Error {
 /// The error of a handler that needs features the attempt does not support (code 573): they are
 /// named in its metadata, under `restate.missing_features`, as their numbers separated by commas.
 pub fn missing_features(features: &[u32]) -> Error {
-    let numbers = features
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    Error::new(
-        codes::UNSUPPORTED_FEATURE,
-        format!("The handler needs features this attempt does not support: {numbers}"),
-    )
-    .with_metadata([("restate.missing_features", numbers)])
+    crate::vm::errors::missing_feature_numbers(features.iter().map(u32::to_string))
 }
 
 // --- The runtime violated the protocol: 571

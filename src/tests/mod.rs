@@ -304,6 +304,7 @@ pub fn start_message(known_entries: u32) -> StartMessage {
         scope: None,
         limit_key: None,
         idempotency_key: None,
+        features: vec![],
     }
 }
 

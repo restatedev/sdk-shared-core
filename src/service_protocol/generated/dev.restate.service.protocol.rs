@@ -49,6 +49,11 @@ pub struct StartMessage {
     /// Since V7
     #[prost(string, optional, tag = "12")]
     pub idempotency_key: ::core::option::Option<::prost::alloc::string::String>,
+    /// Features (see Feature) supported in this attempt, beyond the baseline of the
+    /// negotiated version: the features the runtime supports and has enabled.
+    /// Since V8
+    #[prost(enumeration = "Feature", repeated, tag = "13")]
+    pub features: ::prost::alloc::vec::Vec<i32>,
 }
 /// Nested message and enum types in `StartMessage`.
 pub mod start_message {
@@ -106,12 +111,13 @@ pub struct SuspensionMessage {
 }
 /// Type: 0x0000 + 2
 #[allow(dead_code)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ErrorMessage {
     /// The code can be any HTTP status code, as described <https://www.iana.org/assignments/http-status-codes/http-status-codes.xhtml.>
     /// In addition, we define the following error codes that MAY be used by the SDK for better error reporting:
     /// * JOURNAL_MISMATCH = 570, that is when the SDK cannot replay a journal due to the mismatch between the journal and the actual code.
     /// * PROTOCOL_VIOLATION = 571, that is when the SDK receives an unexpected message or an expected message variant, given its state.
+    /// * UNSUPPORTED_FEATURE = 573, that is when the handler needs a feature the attempt does not support. The metadata says which. Since V8.
     #[prost(uint32, tag = "1")]
     pub code: u32,
     /// Contains a concise error message, e.g. Throwable#getMessage() in Java.
@@ -139,6 +145,16 @@ pub struct ErrorMessage {
     /// What to do in case of an ErrorMessage
     #[prost(enumeration = "ErrorBehavior", tag = "9")]
     pub behavior: i32,
+    /// More about the failure, as a Failure has.
+    ///
+    /// Keys that start with "restate." are defined by the protocol:
+    /// * "restate.missing_features", with code 573: the features (see Feature)
+    ///   the handler needed and the attempt did not support, as their numbers
+    ///   separated by commas. For example "3,7".
+    ///
+    /// Since V8
+    #[prost(message, repeated, tag = "10")]
+    pub metadata: ::prost::alloc::vec::Vec<FailureMetadata>,
 }
 /// Type: 0x0000 + 3
 /// Implementations MUST send this message when the invocation lifecycle ends.
@@ -1044,6 +1060,12 @@ pub struct IdempotentRequestTarget {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Void {}
 /// Service protocol version.
+///
+/// An SDK declares which versions it supports via discovery manifest,
+/// and then on a new attempt the runtime declares which version it chose via
+/// `content-type: application/vnd.restate.invocation.vN`.
+///
+/// Since V8, runtime can declare in StartMessage.features the additional features it supports.
 #[allow(dead_code)]
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -1082,6 +1104,7 @@ pub enum ServiceProtocolVersion {
     V7 = 7,
     /// Added:
     /// * Ephemeral commands: GetStateEphemeralCommandMessage and GetStateEphemeralNotificationMessage
+    /// * Features support
     V8 = 8,
 }
 impl ServiceProtocolVersion {
@@ -1114,6 +1137,36 @@ impl ServiceProtocolVersion {
             "V6" => Some(Self::V6),
             "V7" => Some(Self::V7),
             "V8" => Some(Self::V8),
+            _ => None,
+        }
+    }
+}
+/// An additional functionality supported by the runtime.
+///
+/// A feature is supported in an attempt if the negotiated version has it in its
+/// baseline, or if the runtime lists it in StartMessage.features. On every attempt,
+/// the runtime lists the features it supports and has enabled.
+#[allow(dead_code)]
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Feature {
+    Unspecified = 0,
+}
+impl Feature {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FEATURE_UNSPECIFIED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FEATURE_UNSPECIFIED" => Some(Self::Unspecified),
             _ => None,
         }
     }

@@ -293,6 +293,7 @@ mod tests {
             scope: None,
             limit_key: None,
             idempotency_key: None,
+            features: vec![],
         };
 
         let expected_msg_1 = messages::InputCommandMessage {

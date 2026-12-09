@@ -15,6 +15,12 @@ option java_package = "dev.restate.generated.service.protocol";
 option go_package = "restate.dev/sdk-go/pb/service/protocol";
 
 // Service protocol version.
+//
+// An SDK declares which versions it supports via discovery manifest,
+// and then on a new attempt the runtime declares which version it chose via
+// `content-type: application/vnd.restate.invocation.vN`.
+//
+// Since V8, runtime can declare in StartMessage.features the additional features it supports.
 enum ServiceProtocolVersion {
   SERVICE_PROTOCOL_VERSION_UNSPECIFIED = 0;
   // initial service protocol version
@@ -49,7 +55,17 @@ enum ServiceProtocolVersion {
   V7 = 7;
   // Added:
   // * Ephemeral commands: GetStateEphemeralCommandMessage and GetStateEphemeralNotificationMessage
+  // * Features support
   V8 = 8;
+}
+
+// An additional functionality supported by the runtime.
+//
+// A feature is supported in an attempt if the negotiated version has it in its
+// baseline, or if the runtime lists it in StartMessage.features. On every attempt,
+// the runtime lists the features it supports and has enabled.
+enum Feature {
+  FEATURE_UNSPECIFIED = 0;
 }
 
 // --- Core frames ---
@@ -107,6 +123,11 @@ message StartMessage {
   // If this invocation was called with an idempotency key, returns the idempotency key
   // Since V7
   optional string idempotency_key = 12;
+
+  // Features (see Feature) supported in this attempt, beyond the baseline of the
+  // negotiated version: the features the runtime supports and has enabled.
+  // Since V8
+  repeated Feature features = 13;
 }
 
 // Defines how a set of child futures are combined.
@@ -164,6 +185,7 @@ message ErrorMessage {
   // In addition, we define the following error codes that MAY be used by the SDK for better error reporting:
   // * JOURNAL_MISMATCH = 570, that is when the SDK cannot replay a journal due to the mismatch between the journal and the actual code.
   // * PROTOCOL_VIOLATION = 571, that is when the SDK receives an unexpected message or an expected message variant, given its state.
+  // * UNSUPPORTED_FEATURE = 573, that is when the handler needs a feature the attempt does not support. The metadata says which. Since V8.
   uint32 code = 1;
   // Contains a concise error message, e.g. Throwable#getMessage() in Java.
   string message = 2;
@@ -186,6 +208,16 @@ message ErrorMessage {
 
   // What to do in case of an ErrorMessage
   ErrorBehavior behavior = 9;
+
+  // More about the failure, as a Failure has.
+  //
+  // Keys that start with "restate." are defined by the protocol:
+  // * "restate.missing_features", with code 573: the features (see Feature)
+  //  the handler needed and the attempt did not support, as their numbers
+  //  separated by commas. For example "3,7".
+  //
+  // Since V8
+  repeated FailureMetadata metadata = 10;
 }
 
 // What to do in case of an ErrorMessage.

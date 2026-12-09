@@ -1096,6 +1096,14 @@ impl From<&Error> for ErrorMessage {
                 // Saturate if duration is too large
                 u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             behavior: i32::from(value.behavior),
+            metadata: value
+                .metadata
+                .iter()
+                .map(|(key, value)| FailureMetadata {
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
         }
     }
 }

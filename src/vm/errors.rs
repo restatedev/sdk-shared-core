@@ -144,6 +144,18 @@ well_known_errors! {
     ),
 }
 
+/// The error of a handler that needs features the attempt does not support (code 573): they are
+/// named in its metadata, under `restate.missing_features`, as their numbers separated by commas.
+/// Shared with the explicit recovery protocol.
+pub(crate) fn missing_feature_numbers(numbers: impl Iterator<Item = String>) -> Error {
+    let numbers = numbers.collect::<Vec<_>>().join(",");
+    Error::new(
+        codes::UNSUPPORTED_FEATURE,
+        format!("The handler needs features this attempt does not support: {numbers}"),
+    )
+    .with_metadata([("restate.missing_features", numbers)])
+}
+
 // Other errors
 
 #[derive(Debug, Clone, thiserror::Error)]

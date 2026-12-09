@@ -43,6 +43,28 @@ content-type: application/vnd.restate.invocation.vX
 `X` is the chosen `ServiceProtocolVersion`. If the SDK supports the version, it MUST respond `200` with
 the same `content-type`. If it does not, it MUST respond `415`.
 
+### Features
+
+Since V8, capabilities can be added to the protocol without a new version, as **features** (`Feature` in
+[`protocol.proto`](dev/restate/service/protocol.proto)). A version fixes the framing, what each message
+means, and a **baseline**: the features supported whenever the version is spoken. What is in a version's
+baseline is decided when the version is defined, feature by feature, and written next to it in
+`ServiceProtocolVersion`. Nothing is in a baseline because of its age or its number. V8 has no feature in
+its baseline.
+
+A feature is supported in an attempt if the negotiated version has it in its baseline, or if the runtime
+lists it in `StartMessage.features`. On every attempt, the runtime lists the features it supports and
+has enabled. The deployment does not declare its features: the SDK uses a feature only if it is supported, and ignores the numbers it does not know. If the handler needs a feature the attempt does not support, the SDK fails the
+attempt with `573 UNSUPPORTED_FEATURE`, naming the missing features in the `ErrorMessage` metadata (see
+[`ErrorMessage`](#errormessage)).
+
+Feature numbers are never reused, and a feature keeps its number across versions:
+
+| Range           | Features                                                                                     |
+|-----------------|----------------------------------------------------------------------------------------------|
+| `1–32767`       | Stable features                                                                              |
+| `32768–65535`   | Experimental features: their shape may change, and a feature gets a new stable number when done |
+
 ### SDK identification
 
 The SDK MAY send back an `x-restate-server` header for observability:
@@ -220,6 +242,9 @@ invocation state machine:
 - `random_seed`: seed for the deterministic RNG exposed in the context API.
 - `retry_count_since_last_stored_entry` / `duration_since_last_stored_entry`: retry telemetry.
   Best-effort — may reset across leader changes.
+- `features` (V8+): the features supported in this attempt, beyond the version's baseline: those the
+  runtime supports and has enabled.
+  See [Features](#features).
 
 ## Commands
 
@@ -362,6 +387,13 @@ Two SDK-specific codes are reserved:
 - `570 JOURNAL_MISMATCH` — the SDK cannot replay the journal because its contents diverge from what
   user code expects.
 - `571 PROTOCOL_VIOLATION` — the SDK received an unexpected message given its current state.
+- `573 UNSUPPORTED_FEATURE` — the handler needs a feature the attempt does not support (V8+).
+
+Since V8, `ErrorMessage` carries `metadata` key-value pairs, as `Failure` does. Keys starting with
+`restate.` are defined by the protocol:
+
+- `restate.missing_features`, with code `573`: the features the handler needed and the attempt did not
+  support, as their numbers separated by commas, e.g. `3,7`.
 
 The runtime owns the retry policy. The SDK MAY influence the next retry attempt by setting:
 
