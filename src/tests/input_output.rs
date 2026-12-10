@@ -170,3 +170,22 @@ fn replay_output_too() {
     );
     assert_eq!(output.next(), None);
 }
+
+#[test]
+fn notify_input_should_return_false_on_partial_messages() {
+    let encoder = Encoder::new(Version::maximum_supported_version());
+    let mut vm = CoreVM::mock_init(Version::maximum_supported_version());
+
+    let start_msg_encoded = encoder.encode(&StartMessage {
+        id: Bytes::from_static(b"123"),
+        debug_id: "123".to_string(),
+        known_entries: 1,
+        ..Default::default()
+    });
+    let input_msg_encoded = encoder.encode(&input_entry_message(b"my-data"));
+
+    assert!(!vm.notify_input(start_msg_encoded.slice(0..2)));
+    assert!(vm.notify_input(start_msg_encoded.slice(2..)));
+    assert!(vm.notify_input(input_msg_encoded));
+    assert_eq!(vm.is_ready_to_execute(), Ok(true));
+}
