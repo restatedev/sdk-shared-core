@@ -488,7 +488,8 @@ pub trait VM: Sized {
 
     // --- Input stream
 
-    fn notify_input(&mut self, buffer: Bytes);
+    // Returns true if any progress has been made (that is, the SDK should afterward wakeup a do progress loop, or check is_ready_to_execute)
+    fn notify_input(&mut self, buffer: Bytes) -> bool;
 
     fn notify_input_closed(&mut self);
 

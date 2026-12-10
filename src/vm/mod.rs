@@ -339,25 +339,29 @@ impl super::VM for CoreVM {
         ),
         ret
     )]
-    fn notify_input(&mut self, buffer: Bytes) {
+    fn notify_input(&mut self, buffer: Bytes) -> bool {
+        let mut progress_made = false;
         self.decoder.push(buffer);
         loop {
             match self.decoder.consume_next() {
                 Ok(Some(msg)) => {
+                    progress_made = true;
                     if self.do_transition(NewMessage(msg)).is_err() {
-                        return;
+                        break;
                     }
                 }
                 Ok(None) => {
-                    return;
+                    break;
                 }
                 Err(e) => {
+                    progress_made = true;
                     if self.do_transition(HitError(e.into())).is_err() {
-                        return;
+                        break;
                     }
                 }
             }
         }
+        progress_made
     }
 
     #[instrument(
