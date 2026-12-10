@@ -1,7 +1,6 @@
 use super::*;
 
 use crate::service_protocol::messages::start_message::StateEntry;
-use crate::service_protocol::messages::ErrorBehavior;
 use crate::service_protocol::messages::{
     get_lazy_state_completion_notification_message, get_state_ephemeral_notification_message,
     propose_run_completion_message, run_completion_notification_message,
@@ -13,8 +12,7 @@ use crate::service_protocol::messages::{
 };
 use crate::vm::errors::codes;
 use crate::vm::errors::{
-    ephemeral_command_during_replay, input_closed_while_waiting_ephemeral_notifications,
-    EphemeralStateGetWithClosedInput,
+    input_closed_while_waiting_ephemeral_notifications, EphemeralStateGetWithClosedInput,
 };
 
 fn start_with_state(partial_state: bool, state: &[(&'static str, &'static str)]) -> StartMessage {
@@ -715,55 +713,66 @@ mod failures {
         );
         assert_eq!(output.next(), None);
     }
+}
 
-    #[test]
-    fn during_replay_follows_journal_mismatch_behavior() {
-        let mut output = VMTestCase::with_vm_options(VMOptions {
-            journal_mismatch_retry_behavior: JournalMismatchRetryBehavior::Pause,
-            ..VMOptions::default()
-        })
+#[test_log::test]
+fn during_replay() {
+    let mut output = VMTestCase::new()
         .input(StartMessage {
             known_entries: 2,
-            ..start_with_state(false, &[("STATE", "Francesco")])
+            ..start_with_state(true, &[("STATE", "Francesco")])
         })
         .input(input_entry_message(b"my-data"))
         .input(ClearAllStateCommandMessage::default())
-        .run(|vm| {
+        .run_without_closing_input(|vm, encoder| {
             vm.sys_input().unwrap();
-            assert!(vm.ephemeral_state_get("STATE".to_owned()).is_err());
+            assert!(vm.state().is_replaying());
+
+            // Known key, answered locally
+            let local = vm.ephemeral_state_get("STATE".to_owned()).unwrap();
+            assert_eq!(
+                vm.do_await(UnresolvedFuture::FirstCompleted(vec![]))
+                    .unwrap(),
+                AwaitResponse::EphemeralNotificationReady(local)
+            );
+            assert_eq!(
+                vm.take_ephemeral_notification(local).unwrap(),
+                Some(Value::Success(Bytes::from_static(b"Francesco")))
+            );
+
+            // Unknown key, requested to the runtime, waiting for it is not a journal mismatch
+            let remote = vm.ephemeral_state_get("OTHER".to_owned()).unwrap();
+            assert_eq!(
+                vm.do_await(UnresolvedFuture::FirstCompleted(vec![]))
+                    .unwrap(),
+                AwaitResponse::WaitingExternalProgress {
+                    waiting_input: true,
+                    waiting_run_proposal: false
+                }
+            );
+            vm.notify_input(encoder.encode(&get_state_notification(2, Some("other"))));
+            assert_eq!(
+                vm.do_await(UnresolvedFuture::FirstCompleted(vec![]))
+                    .unwrap(),
+                AwaitResponse::EphemeralNotificationReady(remote)
+            );
+            assert_eq!(
+                vm.take_ephemeral_notification(remote).unwrap(),
+                Some(Value::Success(Bytes::from_static(b"other")))
+            );
+
+            vm.sys_state_clear_all(None).unwrap();
+            assert!(vm.state().is_processing());
         });
 
-        assert_that!(
-            output.next_decoded::<ErrorMessage>().unwrap(),
-            pat!(ErrorMessage {
-                code: eq(codes::JOURNAL_MISMATCH.code() as u32),
-                behavior: eq(i32::from(ErrorBehavior::Pause)),
-            })
-        );
-        assert_eq!(output.next(), None);
-    }
-
-    #[test]
-    fn during_replay() {
-        let mut output = VMTestCase::new()
-            .input(StartMessage {
-                known_entries: 2,
-                ..start_with_state(false, &[("STATE", "Francesco")])
-            })
-            .input(input_entry_message(b"my-data"))
-            .input(ClearAllStateCommandMessage::default())
-            .run(|vm| {
-                vm.sys_input().unwrap();
-                assert_that!(
-                    vm.ephemeral_state_get("STATE".to_owned()),
-                    err(eq_error(ephemeral_command_during_replay()))
-                );
-            });
-
-        assert_that!(
-            output.next_decoded::<ErrorMessage>().unwrap(),
-            error_message_as_error(ephemeral_command_during_replay())
-        );
-        assert_eq!(output.next(), None);
-    }
+    assert_eq!(
+        output
+            .next_decoded::<GetStateEphemeralCommandMessage>()
+            .unwrap(),
+        GetStateEphemeralCommandMessage {
+            ephemeral_completion_id: 2,
+            key: Bytes::from_static(b"OTHER"),
+        }
+    );
+    assert_eq!(output.next(), None);
 }

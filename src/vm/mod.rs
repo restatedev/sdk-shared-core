@@ -4,13 +4,13 @@ use crate::service_protocol::messages::{
     complete_promise_command_message, get_invocation_output_command_message,
     output_command_message, send_signal_command_message, AttachInvocationCommandMessage,
     CallCommandMessage, CompleteAwakeableCommandMessage, CompletePromiseCommandMessage,
-    ErrorBehavior, GetInvocationOutputCommandMessage, GetPromiseCommandMessage,
+    ErrorBehavior, Feature, GetInvocationOutputCommandMessage, GetPromiseCommandMessage,
     IdempotentRequestTarget, OneWayCallCommandMessage, OutputCommandMessage,
     PeekPromiseCommandMessage, SendSignalCommandMessage, SleepCommandMessage, WorkflowTarget,
 };
 use crate::service_protocol::{Decoder, NotificationId, RawMessage, Version, CANCEL_SIGNAL_ID};
 use crate::vm::errors::{
-    empty_idempotency_key, empty_limit_key, empty_scope, suspended, ClosedError,
+    empty_idempotency_key, empty_limit_key, empty_scope, missing_features, suspended, ClosedError,
     OutOfBoundsDuration, UnexpectedStateError, UnsupportedFeatureForNegotiatedVersion,
 };
 use crate::vm::run_state::RunState;
@@ -27,7 +27,6 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::{alphabet, Engine};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use context::{Context, EagerState, Output};
-use ephemeral_commands::EphemeralCommands;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
@@ -65,7 +64,6 @@ pub(crate) enum State {
         run_state: RunState,
         async_results: AsyncResultsState,
         eager_state: EagerState,
-        ephemeral_commands: EphemeralCommands,
     },
     Closed,
 }
@@ -92,7 +90,6 @@ impl State {
                 run_state,
                 async_results,
                 eager_state,
-                ephemeral_commands: Default::default(),
             },
             s => s,
         }
@@ -163,7 +160,6 @@ impl CoreVM {
         Ok(())
     }
 
-    #[allow(dead_code)]
     fn verify_feature_support(
         &mut self,
         feature: &'static str,
@@ -178,6 +174,13 @@ impl CoreVM {
                 )
                 .into(),
             ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_opt_in_feature_support(&mut self, f: Feature) -> VMResult<()> {
+        if !self.context.is_feature_supported(f) {
+            return self.do_transition(HitError(missing_features(&[f])));
         }
         Ok(())
     }
@@ -299,6 +302,7 @@ impl super::VM for CoreVM {
                 negotiated_protocol_version: version,
                 awaiting_on_policy,
                 signal_delivery,
+                ephemeral_commands: Default::default(),
             },
             last_transition: Ok(State::WaitingStart),
             tracked_invocation_ids: vec![],
@@ -481,11 +485,8 @@ impl super::VM for CoreVM {
     )]
     fn do_await(&mut self, unresolved_future: UnresolvedFuture) -> VMResult<AwaitResponse> {
         // Ephemeral notifications take precedence over anything else
-        if let Ok(State::Processing {
-            ephemeral_commands, ..
-        }) = &self.last_transition
-        {
-            if let Some(completion_id) = ephemeral_commands.any_ready() {
+        if let Ok(State::Replaying { .. } | State::Processing { .. }) = &self.last_transition {
+            if let Some(completion_id) = self.context.ephemeral_commands.any_ready() {
                 return Ok(AwaitResponse::EphemeralNotificationReady(completion_id));
             }
         }
@@ -664,6 +665,23 @@ impl super::VM for CoreVM {
         self.verify_feature_support("ephemeral state get", Version::V8)?;
         invocation_debug_logs!(self, "Executing 'Ephemeral state get {key}'");
         self.do_transition(EphemeralStateGet(key))
+    }
+
+    #[instrument(
+        level = "trace",
+        skip(self),
+        fields(
+            restate.invocation.id = self.debug_invocation_id(),
+            restate.protocol.state = self.debug_state(),
+            restate.journal.command_index = self.context.journal.command_index(),
+            restate.protocol.version = %self.context.negotiated_protocol_version
+        ),
+        ret
+    )]
+    fn ephemeral_get_request_claims(&mut self) -> VMResult<EphemeralCompletionId> {
+        self.verify_opt_in_feature_support(Feature::RequestClaims)?;
+        invocation_debug_logs!(self, "Executing 'Ephemeral get request claims'");
+        self.do_transition(EphemeralGetRequestClaims)
     }
 
     #[instrument(
