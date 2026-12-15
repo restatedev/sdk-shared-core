@@ -2,7 +2,7 @@
 //! commit path of a `KvStore` over the VM.
 //!
 //! ```text
-//! begin_commit(vm, StateScope::Object, puts, deletes, head_key, head, ATOMIC_GROUP_BUDGET)?;
+//! begin_commit(vm, StateScope::SystemObject, puts, deletes, head_key, head, ATOMIC_GROUP_BUDGET)?;
 //! // what else commits with it, synchronously: the transaction's sends, with cmd_send
 //! let commit = end_commit(vm)?;        // on any error before it: vm.atomic_group_abort()
 //! // only now await `commit`'s notification: the commit is durable when it comes

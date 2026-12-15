@@ -78,8 +78,10 @@ fn start_message(next_result_id: u32) -> StartMessage {
         attempt: 1,
         next_result_id,
         // Lazy state: what is not in state_map may have a value.
-        is_object_scope_partial_state: true,
-        is_invocation_scope_partial_state: true,
+        is_user_object_scope_partial_state: true,
+        is_system_object_scope_partial_state: true,
+        is_user_invocation_scope_partial_state: true,
+        is_system_invocation_scope_partial_state: true,
         ..Default::default()
     }
 }
@@ -242,10 +244,14 @@ fn the_handler_starts_with_the_start_message_alone() {
 fn result_ids_start_at_next_result_id_and_only_wanted_results_take_one() {
     let mut vm = running(start_message(7));
     // No id: the result is not wanted
-    set(&mut vm, StateScope::Object, "a", "1");
+    set(&mut vm, StateScope::UserObject, "a", "1");
     // 7
     let read = vm
-        .cmd_state_get(StateScope::Object, "other".to_owned(), Default::default())
+        .cmd_state_get(
+            StateScope::UserObject,
+            "other".to_owned(),
+            Default::default(),
+        )
         .unwrap();
     // 8 and 9: the invocation id first
     let call = vm
@@ -258,7 +264,7 @@ fn result_ids_start_at_next_result_id_and_only_wanted_results_take_one() {
     // 11
     let written = vm
         .cmd_state_set(
-            StateScope::Invocation,
+            StateScope::UserInvocation,
             "cursor".to_owned(),
             Bytes::from_static(b"3"),
             Default::default(),
@@ -299,7 +305,7 @@ fn result_ids_start_at_next_result_id_and_only_wanted_results_take_one() {
     assert_eq!((send.invocation_id_result_id, send.result_id), (10, 0));
     let set = output.next::<SetStateActionMessage>();
     assert_eq!(set.result_id, 11);
-    assert_eq!(set.scope, messages::StateScope::Invocation as i32);
+    assert_eq!(set.scope, messages::StateScope::UserInvocation as i32);
     assert!(output.is_over());
 }
 
@@ -310,25 +316,25 @@ fn state_is_answered_locally_per_scope() {
     let mut vm = running(StartMessage {
         state_map: vec![
             StateEntry {
-                scope: messages::StateScope::Object as i32,
+                scope: messages::StateScope::UserObject as i32,
                 key: Bytes::from_static(b"head"),
                 value: Some(Bytes::from_static(b"h1").into()),
             },
             // Known to have no value
             StateEntry {
-                scope: messages::StateScope::Object as i32,
+                scope: messages::StateScope::UserObject as i32,
                 key: Bytes::from_static(b"gone"),
                 value: None,
             },
             StateEntry {
-                scope: messages::StateScope::Invocation as i32,
+                scope: messages::StateScope::UserInvocation as i32,
                 key: Bytes::from_static(b"head"),
                 value: Some(Bytes::from_static(b"other").into()),
             },
         ],
         // The object's state is partly there; the invocation's is all there
-        is_object_scope_partial_state: true,
-        is_invocation_scope_partial_state: false,
+        is_user_object_scope_partial_state: true,
+        is_user_invocation_scope_partial_state: false,
         ..start_message(1)
     });
     let get = |vm: &mut CoreExplicitRecoveryVM, scope, key: &str| {
@@ -336,12 +342,12 @@ fn state_is_answered_locally_per_scope() {
             .unwrap()
     };
 
-    let object_head = get(&mut vm, StateScope::Object, "head");
-    let object_gone = get(&mut vm, StateScope::Object, "gone");
-    let invocation_head = get(&mut vm, StateScope::Invocation, "head");
-    let invocation_missing = get(&mut vm, StateScope::Invocation, "missing");
+    let object_head = get(&mut vm, StateScope::UserObject, "head");
+    let object_gone = get(&mut vm, StateScope::UserObject, "gone");
+    let invocation_head = get(&mut vm, StateScope::UserInvocation, "head");
+    let invocation_missing = get(&mut vm, StateScope::UserInvocation, "missing");
     let invocation_keys = vm
-        .cmd_state_get_keys(StateScope::Invocation, Default::default())
+        .cmd_state_get_keys(StateScope::UserInvocation, Default::default())
         .unwrap();
     assert_eq!(
         take_all(&mut vm),
@@ -354,14 +360,113 @@ fn state_is_answered_locally_per_scope() {
         ]
     );
     // Not there, in a scope partly there: asked
-    get(&mut vm, StateScope::Object, "missing");
+    get(&mut vm, StateScope::UserObject, "missing");
     // None of the local answers counts as a notification of the runtime
     vm.notify_input_closed();
 
     let mut output = Output::of(&mut vm);
     let asked = output.next::<GetStateActionMessage>();
     assert_eq!(asked.key, Bytes::from_static(b"missing"));
-    assert_eq!(asked.scope, messages::StateScope::Object as i32);
+    assert_eq!(asked.scope, messages::StateScope::UserObject as i32);
+    assert_eq!(
+        output.next::<ShutdownMessage>(),
+        ShutdownMessage {
+            processed_notifications: 0
+        }
+    );
+    assert!(output.is_over());
+}
+
+#[test]
+fn user_and_system_state_are_apart() {
+    let mut vm = running(StartMessage {
+        state_map: vec![
+            StateEntry {
+                scope: messages::StateScope::UserObject as i32,
+                key: Bytes::from_static(b"head"),
+                value: Some(Bytes::from_static(b"user").into()),
+            },
+            StateEntry {
+                scope: messages::StateScope::SystemObject as i32,
+                key: Bytes::from_static(b"head"),
+                value: Some(Bytes::from_static(b"system").into()),
+            },
+            StateEntry {
+                scope: messages::StateScope::SystemInvocation as i32,
+                key: Bytes::from_static(b"cursor"),
+                value: Some(Bytes::from_static(b"3").into()),
+            },
+        ],
+        // Each scope has its own flag: the system scopes are all there, the user ones are not
+        is_user_object_scope_partial_state: true,
+        is_system_object_scope_partial_state: false,
+        is_user_invocation_scope_partial_state: true,
+        is_system_invocation_scope_partial_state: false,
+        ..start_message(1)
+    });
+    let get = |vm: &mut CoreExplicitRecoveryVM, scope, key: &str| {
+        vm.cmd_state_get(scope, key.to_owned(), Default::default())
+            .unwrap()
+    };
+    let keys = |vm: &mut CoreExplicitRecoveryVM, scope| {
+        vm.cmd_state_get_keys(scope, Default::default()).unwrap()
+    };
+
+    // The same key in two scopes names two values
+    let user_head = get(&mut vm, StateScope::UserObject, "head");
+    let system_head = get(&mut vm, StateScope::SystemObject, "head");
+    // Complete scopes answer locally, also for a key that is not there
+    let system_missing = get(&mut vm, StateScope::SystemObject, "missing");
+    let system_object_keys = keys(&mut vm, StateScope::SystemObject);
+    let system_invocation_keys = keys(&mut vm, StateScope::SystemInvocation);
+    // Clearing a whole scope leaves the other three alone
+    vm.cmd_state_clear_all(StateScope::SystemObject, Default::default(), false)
+        .unwrap();
+    let system_head_after = get(&mut vm, StateScope::SystemObject, "head");
+    let user_head_after = get(&mut vm, StateScope::UserObject, "head");
+    let system_cursor_after = get(&mut vm, StateScope::SystemInvocation, "cursor");
+    assert_eq!(
+        take_all(&mut vm),
+        vec![
+            notification(user_head, success("user")),
+            notification(system_head, success("system")),
+            notification(system_missing, Value::Void),
+            notification(
+                system_object_keys,
+                Value::StateKeys(vec!["head".to_owned()])
+            ),
+            notification(
+                system_invocation_keys,
+                Value::StateKeys(vec!["cursor".to_owned()])
+            ),
+            notification(system_head_after, Value::Void),
+            notification(user_head_after, success("user")),
+            notification(system_cursor_after, success("3")),
+        ]
+    );
+
+    // A partial user scope asks the runtime, even when its system twin is complete
+    get(&mut vm, StateScope::UserInvocation, "cursor");
+    set(&mut vm, StateScope::SystemInvocation, "cursor", "4");
+    vm.notify_input_closed();
+
+    let mut output = Output::of(&mut vm);
+    assert_eq!(
+        output.next::<ClearAllStateActionMessage>().scope,
+        messages::StateScope::SystemObject as i32
+    );
+    let asked = output.next::<GetStateActionMessage>();
+    assert_eq!(
+        (asked.scope, asked.key),
+        (
+            messages::StateScope::UserInvocation as i32,
+            Bytes::from_static(b"cursor")
+        )
+    );
+    assert_eq!(
+        output.next::<SetStateActionMessage>().scope,
+        messages::StateScope::SystemInvocation as i32
+    );
     assert_eq!(
         output.next::<ShutdownMessage>(),
         ShutdownMessage {
@@ -385,21 +490,29 @@ fn a_large_written_value_is_not_kept_and_is_asked_for() {
         &mut vm,
         StartMessage {
             // All of the object's state is there: it is empty
-            is_object_scope_partial_state: false,
+            is_user_object_scope_partial_state: false,
             ..start_message(1)
         },
     );
-    set(&mut vm, StateScope::Object, "small", "tiny");
-    set(&mut vm, StateScope::Object, "page", "a whole page");
+    set(&mut vm, StateScope::UserObject, "small", "tiny");
+    set(&mut vm, StateScope::UserObject, "page", "a whole page");
     let small = vm
-        .cmd_state_get(StateScope::Object, "small".to_owned(), Default::default())
+        .cmd_state_get(
+            StateScope::UserObject,
+            "small".to_owned(),
+            Default::default(),
+        )
         .unwrap();
     let page = vm
-        .cmd_state_get(StateScope::Object, "page".to_owned(), Default::default())
+        .cmd_state_get(
+            StateScope::UserObject,
+            "page".to_owned(),
+            Default::default(),
+        )
         .unwrap();
     // The keys are known all the same
     let keys = vm
-        .cmd_state_get_keys(StateScope::Object, Default::default())
+        .cmd_state_get_keys(StateScope::UserObject, Default::default())
         .unwrap();
     assert_eq!(
         take_all(&mut vm),
@@ -433,8 +546,8 @@ fn a_large_written_value_is_not_kept_and_is_asked_for() {
 fn a_group_leaves_as_one_message_with_its_own_result() {
     let mut vm = running(start_message(7));
     vm.atomic_group_start().unwrap();
-    set(&mut vm, StateScope::Object, "tail", "t");
-    set(&mut vm, StateScope::Object, "head", "h");
+    set(&mut vm, StateScope::UserObject, "tail", "t");
+    set(&mut vm, StateScope::UserObject, "head", "h");
     let send = vm
         .cmd_send(target(), Bytes::new(), None, Default::default())
         .unwrap();
@@ -446,7 +559,11 @@ fn a_group_leaves_as_one_message_with_its_own_result() {
         .unwrap();
     // The attempt reads what the group wrote, once it is sent
     let head = vm
-        .cmd_state_get(StateScope::Object, "head".to_owned(), Default::default())
+        .cmd_state_get(
+            StateScope::UserObject,
+            "head".to_owned(),
+            Default::default(),
+        )
         .unwrap();
     assert_eq!(take_all(&mut vm), vec![notification(head, success("h"))]);
 
@@ -496,7 +613,7 @@ fn a_group_leaves_as_one_message_with_its_own_result() {
 fn what_a_group_cannot_hold_fails_the_attempt() {
     for not_groupable in [
         (|vm: &mut CoreExplicitRecoveryVM| {
-            vm.cmd_state_get(StateScope::Object, "k".to_owned(), Default::default())
+            vm.cmd_state_get(StateScope::UserObject, "k".to_owned(), Default::default())
                 .map(drop)
         }) as fn(&mut CoreExplicitRecoveryVM) -> std::result::Result<(), Error>,
         |vm| vm.cmd_flush(Default::default()).map(drop),
@@ -509,7 +626,7 @@ fn what_a_group_cannot_hold_fails_the_attempt() {
     ] {
         let mut vm = running(start_message(1));
         vm.atomic_group_start().unwrap();
-        set(&mut vm, StateScope::Object, "head", "h");
+        set(&mut vm, StateScope::UserObject, "head", "h");
         assert_that!(not_groupable(&mut vm), err(anything()));
         assert_eq!(vm.state(), AttemptState::Closed);
 
@@ -526,11 +643,11 @@ fn what_a_group_cannot_hold_fails_the_attempt() {
 #[test]
 fn an_aborted_group_sends_nothing_and_changes_nothing() {
     let mut vm = running(StartMessage {
-        is_object_scope_partial_state: false,
+        is_user_object_scope_partial_state: false,
         ..start_message(1)
     });
     vm.atomic_group_start().unwrap();
-    set(&mut vm, StateScope::Object, "head", "h");
+    set(&mut vm, StateScope::UserObject, "head", "h");
     let send = vm
         .cmd_send(target(), Bytes::new(), None, Default::default())
         .unwrap();
@@ -540,7 +657,11 @@ fn an_aborted_group_sends_nothing_and_changes_nothing() {
     );
     // The write never happened
     let head = vm
-        .cmd_state_get(StateScope::Object, "head".to_owned(), Default::default())
+        .cmd_state_get(
+            StateScope::UserObject,
+            "head".to_owned(),
+            Default::default(),
+        )
         .unwrap();
     assert_eq!(take_all(&mut vm), vec![notification(head, Value::Void)]);
     // The id the send took is not used again
@@ -570,7 +691,7 @@ fn shutdown_answers_at_once_with_the_notifications_handed_out() {
     // Received and decoded, but the handler never got it
     notify(&mut vm, result(2, value("returned")));
     // An action the handler already made goes before the answer
-    set(&mut vm, StateScope::Invocation, "progress", "1");
+    set(&mut vm, StateScope::UserInvocation, "progress", "1");
 
     vm.notify_input_closed();
 
@@ -599,7 +720,7 @@ fn shutdown_answers_at_once_with_the_notifications_handed_out() {
 fn shutdown_drops_an_open_group() {
     let mut vm = running(start_message(1));
     vm.atomic_group_start().unwrap();
-    set(&mut vm, StateScope::Object, "head", "h");
+    set(&mut vm, StateScope::UserObject, "head", "h");
     vm.notify_input_closed();
 
     let mut output = Output::of(&mut vm);
@@ -666,7 +787,7 @@ fn signals_flush_spans_and_record_levels() {
         )
         .unwrap();
     vm.cmd_state_set(
-        StateScope::Object,
+        StateScope::UserObject,
         "v22/tail/1".to_owned(),
         Bytes::from_static(b"page"),
         ActionOptions::default().recorded(RecordLevel::None),
@@ -833,7 +954,7 @@ fn more_of_what_the_runtime_must_not_send() {
     assert_violation(&mut vm);
 
     // A preloaded entry of no scope, or of a scope this version does not define
-    for scope in [messages::StateScope::Unspecified as i32, 7] {
+    for scope in [messages::StateScope::Unspecified as i32, 5, 7] {
         let mut vm = new_vm();
         notify(
             &mut vm,
@@ -942,18 +1063,21 @@ fn an_empty_group_whose_result_is_wanted_is_a_flush() {
 
 #[test]
 fn what_the_vm_refuses_from_the_sdk() {
-    // Object state where the target has no key
-    let mut vm = running(StartMessage {
-        key: String::new(),
-        ..start_message(1)
-    });
-    // Invocation state is there for every handler
-    set(&mut vm, StateScope::Invocation, "cursor", "1");
-    assert_that!(
-        vm.cmd_state_get(StateScope::Object, "k".to_owned(), Default::default()),
-        err(anything())
-    );
-    assert_eq!(vm.state(), AttemptState::Closed);
+    // Object state, user or system, where the target has no key
+    for object_scope in [StateScope::UserObject, StateScope::SystemObject] {
+        let mut vm = running(StartMessage {
+            key: String::new(),
+            ..start_message(1)
+        });
+        // Invocation state, user and system, is there for every handler
+        set(&mut vm, StateScope::UserInvocation, "cursor", "1");
+        set(&mut vm, StateScope::SystemInvocation, "cursor", "1");
+        assert_that!(
+            vm.cmd_state_get(object_scope, "k".to_owned(), Default::default()),
+            err(anything())
+        );
+        assert_eq!(vm.state(), AttemptState::Closed);
+    }
 
     // A parent span this attempt never started
     let mut vm = running(start_message(1));
@@ -1144,7 +1268,7 @@ fn invalid_input_fails_the_action_alone_sends_nothing_and_takes_no_result_id() {
 fn invalid_input_in_a_group_leaves_it_open_for_the_sdk_to_abort() {
     let mut vm = running(start_message(1));
     vm.atomic_group_start().unwrap();
-    set(&mut vm, StateScope::Object, "head", "h");
+    set(&mut vm, StateScope::UserObject, "head", "h");
     assert_that!(
         vm.cmd_signal_send(
             "inv_bogus".to_owned(),
@@ -1156,12 +1280,12 @@ fn invalid_input_in_a_group_leaves_it_open_for_the_sdk_to_abort() {
         err(is_invalid_input())
     );
     // Still in the group: more can go in, and the SDK aborts it, as on every error in it
-    set(&mut vm, StateScope::Object, "tail", "t");
+    set(&mut vm, StateScope::UserObject, "tail", "t");
     assert_eq!(vm.atomic_group_abort().unwrap(), vec![]);
     assert_eq!(vm.state(), AttemptState::Running);
     // The group, retried with a valid id, goes out with result ids from 1
     vm.atomic_group_start().unwrap();
-    set(&mut vm, StateScope::Object, "head", "h");
+    set(&mut vm, StateScope::UserObject, "head", "h");
     vm.cmd_signal_send(
         OTHER.to_owned(),
         "go".to_owned(),
@@ -1217,7 +1341,7 @@ fn a_span_is_sent_outside_the_open_group_and_can_parent_what_is_in_it() {
     vm.atomic_group_start().unwrap();
     let span = vm.span_start("commit".to_owned(), None).unwrap();
     vm.cmd_state_set(
-        StateScope::Object,
+        StateScope::UserObject,
         "head".to_owned(),
         Bytes::from_static(b"h"),
         ActionOptions::default().inside(span),
@@ -1255,7 +1379,7 @@ fn ids_follow_the_wire_order_in_a_group_and_a_call_in_it_may_want_its_result() {
     // 10: a write whose result is wanted
     let written = vm
         .cmd_state_set(
-            StateScope::Invocation,
+            StateScope::UserInvocation,
             "step".to_owned(),
             Bytes::from_static(b"1"),
             Default::default(),
@@ -1362,7 +1486,7 @@ fn an_unasked_shutdown_says_what_was_processed_and_drops_an_open_group() {
     notify(&mut vm, result(1, void()));
     take_all(&mut vm);
     vm.atomic_group_start().unwrap();
-    set(&mut vm, StateScope::Object, "head", "h");
+    set(&mut vm, StateScope::UserObject, "head", "h");
     vm.shutdown();
     assert_eq!(vm.state(), AttemptState::Closed);
     assert_that!(vm.cmd_flush(Default::default()), err(is_shut_down()));
@@ -1418,13 +1542,17 @@ fn a_cancel_signal_not_taken_is_not_counted() {
 fn clear_all_makes_a_partial_scope_whole_and_aborted_ids_are_skipped() {
     let mut vm = running(start_message(1));
     // The invocation scope is partial in start_message: a read is asked
-    vm.cmd_state_clear_all(StateScope::Invocation, Default::default(), false)
+    vm.cmd_state_clear_all(StateScope::UserInvocation, Default::default(), false)
         .unwrap();
     let missing = vm
-        .cmd_state_get(StateScope::Invocation, "k".to_owned(), Default::default())
+        .cmd_state_get(
+            StateScope::UserInvocation,
+            "k".to_owned(),
+            Default::default(),
+        )
         .unwrap();
     let keys = vm
-        .cmd_state_get_keys(StateScope::Invocation, Default::default())
+        .cmd_state_get_keys(StateScope::UserInvocation, Default::default())
         .unwrap();
     assert_eq!(
         take_all(&mut vm),
@@ -1434,7 +1562,7 @@ fn clear_all_makes_a_partial_scope_whole_and_aborted_ids_are_skipped() {
         ]
     );
     // The object scope is untouched: still asked
-    vm.cmd_state_get(StateScope::Object, "k".to_owned(), Default::default())
+    vm.cmd_state_get(StateScope::UserObject, "k".to_owned(), Default::default())
         .unwrap();
 
     vm.atomic_group_start().unwrap();
@@ -1521,7 +1649,7 @@ fn waiting_start_misuse_is_internal_and_non_utf8_state_keys_are_violations() {
         &mut vm,
         StartMessage {
             state_map: vec![StateEntry {
-                scope: messages::StateScope::Object as i32,
+                scope: messages::StateScope::UserObject as i32,
                 key: Bytes::from_static(&[0xff, 0xfe]),
                 value: None,
             }],
@@ -1532,7 +1660,7 @@ fn waiting_start_misuse_is_internal_and_non_utf8_state_keys_are_violations() {
 
     // Non-UTF-8 key in Result::StateKeys is 571 PROTOCOL_VIOLATION
     let mut vm = running(start_message(1));
-    vm.cmd_state_get_keys(StateScope::Object, Default::default())
+    vm.cmd_state_get_keys(StateScope::UserObject, Default::default())
         .unwrap();
     notify(
         &mut vm,
@@ -1580,12 +1708,12 @@ fn validation_checks_empty_attach_idempotency_key_invoke_time_order_and_cache_hi
     // Unknown parent_span fails even on a local state cache hit
     let unknown = crate::explicit_recovery::SpanId::try_from(42).unwrap();
     let mut vm = running(StartMessage {
-        is_object_scope_partial_state: false,
+        is_user_object_scope_partial_state: false,
         ..start_message(1)
     });
     assert_eq!(
         vm.cmd_state_get(
-            StateScope::Object,
+            StateScope::UserObject,
             "missing".to_owned(),
             ActionOptions::default().inside(unknown)
         )
@@ -1595,13 +1723,16 @@ fn validation_checks_empty_attach_idempotency_key_invoke_time_order_and_cache_hi
     );
 
     let mut vm = running(StartMessage {
-        is_object_scope_partial_state: false,
+        is_user_object_scope_partial_state: false,
         ..start_message(1)
     });
     assert_eq!(
-        vm.cmd_state_get_keys(StateScope::Object, ActionOptions::default().inside(unknown))
-            .unwrap_err()
-            .code(),
+        vm.cmd_state_get_keys(
+            StateScope::UserObject,
+            ActionOptions::default().inside(unknown)
+        )
+        .unwrap_err()
+        .code(),
         codes::INTERNAL.code()
     );
 }

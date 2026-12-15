@@ -76,7 +76,7 @@ pub(crate) fn unknown_span(span: SpanId) -> Error {
 pub(crate) fn object_state_without_key() -> Error {
     Error::new(
         codes::INTERNAL,
-        "The target of this invocation has no key: there is no object state to read or write",
+        "The target of this invocation has no key: there is no object state (user or system) to read or write",
     )
 }
 

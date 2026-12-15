@@ -3,7 +3,7 @@ use crate::explicit_recovery::vm::context::{Context, StartInfo};
 use crate::explicit_recovery::vm::errors::{
     input_closed_before_start, protocol_violation, unexpected_message,
 };
-use crate::explicit_recovery::vm::local_state::LocalState;
+use crate::explicit_recovery::vm::local_state::{LocalState, PartialScopes};
 use crate::explicit_recovery::vm::transitions::{HitShutdown, Transition};
 use crate::explicit_recovery::vm::{Attempt, State};
 use crate::explicit_recovery::StateScope;
@@ -71,8 +71,10 @@ impl Transition<Context, NewStartMessage> for State {
             .into_iter()
             .map(|entry| {
                 let scope = match messages::StateScope::try_from(entry.scope) {
-                    Ok(messages::StateScope::Object) => StateScope::Object,
-                    Ok(messages::StateScope::Invocation) => StateScope::Invocation,
+                    Ok(messages::StateScope::UserObject) => StateScope::UserObject,
+                    Ok(messages::StateScope::SystemObject) => StateScope::SystemObject,
+                    Ok(messages::StateScope::UserInvocation) => StateScope::UserInvocation,
+                    Ok(messages::StateScope::SystemInvocation) => StateScope::SystemInvocation,
                     Ok(messages::StateScope::Unspecified) | Err(_) => {
                         return Err(protocol_violation(format!(
                             "StartMessage.state_map names the state scope {}, which is not a scope of this version",
@@ -91,8 +93,12 @@ impl Transition<Context, NewStartMessage> for State {
             .collect::<Result<Vec<_>, Error>>()?;
         let local_state = LocalState::new(
             preloaded,
-            msg.is_object_scope_partial_state,
-            msg.is_invocation_scope_partial_state,
+            PartialScopes {
+                user_object: msg.is_user_object_scope_partial_state,
+                system_object: msg.is_system_object_scope_partial_state,
+                user_invocation: msg.is_user_invocation_scope_partial_state,
+                system_invocation: msg.is_system_invocation_scope_partial_state,
+            },
         );
 
         context.start_info = Some(StartInfo {

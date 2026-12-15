@@ -41,14 +41,16 @@ pub struct StartMessage {
     /// protolint:disable:next REPEATED_FIELD_NAMES_PLURALIZED
     #[prost(message, repeated, tag = "24")]
     pub state_map: ::prost::alloc::vec::Vec<start_message::StateEntry>,
-    /// False: state_map holds every key of the object scope that has a value.
-    /// True: other keys of that scope may exist.
+    /// One flag per scope. False: state_map holds every key of that scope that
+    /// has a value. True: other keys of that scope may exist.
     #[prost(bool, tag = "25")]
-    pub is_object_scope_partial_state: bool,
-    /// False: state_map holds every key of the invocation scope that has a
-    /// value. True: other keys of that scope may exist.
+    pub is_user_object_scope_partial_state: bool,
     #[prost(bool, tag = "26")]
-    pub is_invocation_scope_partial_state: bool,
+    pub is_system_object_scope_partial_state: bool,
+    #[prost(bool, tag = "27")]
+    pub is_user_invocation_scope_partial_state: bool,
+    #[prost(bool, tag = "28")]
+    pub is_system_invocation_scope_partial_state: bool,
     /// Features (see Feature) the runtime supports in this attempt, beyond the
     /// baseline of the negotiated version.
     #[prost(uint32, repeated, tag = "32")]
@@ -263,7 +265,7 @@ pub struct ClearStateActionMessage {
     pub record: i32,
 }
 /// Type: 0x0414
-/// Clears every key of a state scope. The other scope is not touched.
+/// Clears every key of a state scope. The other scopes are not touched.
 #[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ClearAllStateActionMessage {
@@ -874,7 +876,7 @@ impl RecordLevel {
         }
     }
 }
-/// The scope of a state key: whose state it is.
+/// The scope of a state key.
 #[allow(dead_code)]
 #[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -884,10 +886,12 @@ pub enum StateScope {
     Unspecified = 0,
     /// The state of the object the invocation targets. Every invocation of that
     /// object sees it, and it outlives them. Only when the target has a key.
-    Object = 1,
+    UserObject = 1,
+    SystemObject = 2,
     /// The state of the invocation. Only this invocation sees it, in every one
     /// of its attempts, and it ends with the invocation.
-    Invocation = 2,
+    UserInvocation = 3,
+    SystemInvocation = 4,
 }
 impl StateScope {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -897,16 +901,20 @@ impl StateScope {
     pub fn as_str_name(&self) -> &'static str {
         match self {
             Self::Unspecified => "STATE_SCOPE_UNSPECIFIED",
-            Self::Object => "OBJECT",
-            Self::Invocation => "INVOCATION",
+            Self::UserObject => "USER_OBJECT",
+            Self::SystemObject => "SYSTEM_OBJECT",
+            Self::UserInvocation => "USER_INVOCATION",
+            Self::SystemInvocation => "SYSTEM_INVOCATION",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
     pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
         match value {
             "STATE_SCOPE_UNSPECIFIED" => Some(Self::Unspecified),
-            "OBJECT" => Some(Self::Object),
-            "INVOCATION" => Some(Self::Invocation),
+            "USER_OBJECT" => Some(Self::UserObject),
+            "SYSTEM_OBJECT" => Some(Self::SystemObject),
+            "USER_INVOCATION" => Some(Self::UserInvocation),
+            "SYSTEM_INVOCATION" => Some(Self::SystemInvocation),
             _ => None,
         }
     }
