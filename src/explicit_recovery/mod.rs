@@ -112,13 +112,26 @@ impl TryFrom<u32> for SpanId {
     }
 }
 
-/// Whose state a state key is in.
+/// Whose state a state key is in, and who it is for.
+///
+/// Object state belongs to the object the invocation targets: every invocation of the object
+/// sees it, and it outlives them. Invocation state belongs to the invocation: every attempt of it
+/// finds it, and it ends with it.
+///
+/// User state is what user code reads and writes through the SDK's state API. System state
+/// belongs to the SDK itself: an embedded database, or anything else it keeps for itself. The
+/// runtime treats the two alike, and keeps them apart: the same key in two scopes names two
+/// values.
 #[derive(Debug, Hash, Clone, Copy, Eq, PartialEq)]
 pub enum StateScope {
-    /// The state of the object the invocation targets.
-    Object,
-    /// The state of the invocation: every attempt of it finds it, and it ends with it.
-    Invocation,
+    /// The object's state, for user code.
+    UserObject,
+    /// The object's state, for the SDK.
+    SystemObject,
+    /// The invocation's state, for user code.
+    UserInvocation,
+    /// The invocation's state, for the SDK.
+    SystemInvocation,
 }
 
 /// How much of an action the runtime records.

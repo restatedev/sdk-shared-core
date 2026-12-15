@@ -64,30 +64,40 @@ impl ScopeState {
     }
 }
 
+/// Whether the start message preloaded only part of each scope.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PartialScopes {
+    pub(crate) user_object: bool,
+    pub(crate) system_object: bool,
+    pub(crate) user_invocation: bool,
+    pub(crate) system_invocation: bool,
+}
+
 /// The state known without asking the runtime, by state key (a scope, and a key in it): what
 /// the start message preloaded, and what this attempt wrote since, as far as it was kept.
 #[derive(Debug)]
 pub(crate) struct LocalState {
-    object: ScopeState,
-    invocation: ScopeState,
+    user_object: ScopeState,
+    system_object: ScopeState,
+    user_invocation: ScopeState,
+    system_invocation: ScopeState,
 }
 
 impl LocalState {
     /// `preloaded`: each state key with its value, or `None` when it is known to have none.
     pub(crate) fn new(
         preloaded: Vec<(StateScope, String, Option<Bytes>)>,
-        is_object_scope_partial: bool,
-        is_invocation_scope_partial: bool,
+        partial: PartialScopes,
     ) -> Self {
+        let scope_state = |is_partial| ScopeState {
+            is_partial,
+            entries: Default::default(),
+        };
         let mut this = Self {
-            object: ScopeState {
-                is_partial: is_object_scope_partial,
-                entries: Default::default(),
-            },
-            invocation: ScopeState {
-                is_partial: is_invocation_scope_partial,
-                entries: Default::default(),
-            },
+            user_object: scope_state(partial.user_object),
+            system_object: scope_state(partial.system_object),
+            user_invocation: scope_state(partial.user_invocation),
+            system_invocation: scope_state(partial.system_invocation),
         };
         for (scope, key, value) in preloaded {
             this.scope_mut(scope).entries.insert(
@@ -103,15 +113,19 @@ impl LocalState {
 
     fn scope(&self, scope: StateScope) -> &ScopeState {
         match scope {
-            StateScope::Object => &self.object,
-            StateScope::Invocation => &self.invocation,
+            StateScope::UserObject => &self.user_object,
+            StateScope::SystemObject => &self.system_object,
+            StateScope::UserInvocation => &self.user_invocation,
+            StateScope::SystemInvocation => &self.system_invocation,
         }
     }
 
     fn scope_mut(&mut self, scope: StateScope) -> &mut ScopeState {
         match scope {
-            StateScope::Object => &mut self.object,
-            StateScope::Invocation => &mut self.invocation,
+            StateScope::UserObject => &mut self.user_object,
+            StateScope::SystemObject => &mut self.system_object,
+            StateScope::UserInvocation => &mut self.user_invocation,
+            StateScope::SystemInvocation => &mut self.system_invocation,
         }
     }
 
@@ -160,30 +174,91 @@ mod tests {
 
     #[test]
     fn clear_on_complete_scope_removes_entry_without_tombstone() {
-        let mut state = LocalState::new(vec![], false, true);
+        let mut state = LocalState::new(
+            vec![],
+            PartialScopes {
+                user_object: false,
+                user_invocation: true,
+                ..PartialScopes::default()
+            },
+        );
         state.apply(
             StateOp::Set(
-                StateScope::Object,
+                StateScope::UserObject,
                 "k1".to_owned(),
                 Bytes::from_static(b"v"),
             ),
             1024,
         );
-        state.apply(StateOp::Clear(StateScope::Object, "k1".to_owned()), 1024);
-        assert!(state.object.entries.is_empty());
+        state.apply(
+            StateOp::Clear(StateScope::UserObject, "k1".to_owned()),
+            1024,
+        );
+        assert!(state.user_object.entries.is_empty());
         assert!(matches!(
-            state.get(StateScope::Object, "k1"),
+            state.get(StateScope::UserObject, "k1"),
             LocalGet::Absent
         ));
 
         state.apply(
-            StateOp::Clear(StateScope::Invocation, "k2".to_owned()),
+            StateOp::Clear(StateScope::UserInvocation, "k2".to_owned()),
             1024,
         );
-        assert_eq!(state.invocation.entries.len(), 1);
+        assert_eq!(state.user_invocation.entries.len(), 1);
         assert!(matches!(
-            state.get(StateScope::Invocation, "k2"),
+            state.get(StateScope::UserInvocation, "k2"),
             LocalGet::Absent
+        ));
+    }
+
+    #[test]
+    fn scopes_are_apart() {
+        let mut state = LocalState::new(
+            vec![
+                (
+                    StateScope::UserObject,
+                    "k".to_owned(),
+                    Some(Bytes::from_static(b"user")),
+                ),
+                (
+                    StateScope::SystemObject,
+                    "k".to_owned(),
+                    Some(Bytes::from_static(b"system")),
+                ),
+            ],
+            PartialScopes {
+                user_object: true,
+                system_object: false,
+                user_invocation: true,
+                system_invocation: false,
+            },
+        );
+        assert!(matches!(
+            state.get(StateScope::UserObject, "k"),
+            LocalGet::Value(v) if v == "user"
+        ));
+        assert!(matches!(
+            state.get(StateScope::SystemObject, "k"),
+            LocalGet::Value(v) if v == "system"
+        ));
+        // Partial: not known. Complete: known to have no value.
+        assert!(matches!(
+            state.get(StateScope::UserInvocation, "k"),
+            LocalGet::Unknown
+        ));
+        assert!(matches!(
+            state.get(StateScope::SystemInvocation, "k"),
+            LocalGet::Absent
+        ));
+
+        state.apply(StateOp::ClearAll(StateScope::SystemObject), 1024);
+        assert!(matches!(
+            state.get(StateScope::SystemObject, "k"),
+            LocalGet::Absent
+        ));
+        assert!(matches!(
+            state.get(StateScope::UserObject, "k"),
+            LocalGet::Value(v) if v == "user"
         ));
     }
 }

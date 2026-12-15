@@ -35,8 +35,10 @@ impl From<RecordLevel> for messages::RecordLevel {
 impl From<StateScope> for messages::StateScope {
     fn from(value: StateScope) -> Self {
         match value {
-            StateScope::Object => messages::StateScope::Object,
-            StateScope::Invocation => messages::StateScope::Invocation,
+            StateScope::UserObject => messages::StateScope::UserObject,
+            StateScope::SystemObject => messages::StateScope::SystemObject,
+            StateScope::UserInvocation => messages::StateScope::UserInvocation,
+            StateScope::SystemInvocation => messages::StateScope::SystemInvocation,
         }
     }
 }
@@ -58,7 +60,9 @@ pub(super) fn record_fields(
 }
 
 pub(super) fn check_scope(start_info: &StartInfo, scope: StateScope) -> Result<(), Error> {
-    if scope == StateScope::Object && start_info.key.is_empty() {
+    if matches!(scope, StateScope::UserObject | StateScope::SystemObject)
+        && start_info.key.is_empty()
+    {
         return Err(object_state_without_key());
     }
     Ok(())
