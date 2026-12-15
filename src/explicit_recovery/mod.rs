@@ -134,29 +134,6 @@ pub enum StateScope {
     SystemInvocation,
 }
 
-impl StateScope {
-    /// Every scope.
-    pub const ALL: [StateScope; 4] = [
-        StateScope::UserObject,
-        StateScope::SystemObject,
-        StateScope::UserInvocation,
-        StateScope::SystemInvocation,
-    ];
-
-    /// Whether the scope is the object's state: it exists only when the target has a key.
-    pub fn is_object(self) -> bool {
-        matches!(self, StateScope::UserObject | StateScope::SystemObject)
-    }
-
-    /// Whether the scope is the SDK's own state.
-    pub fn is_system(self) -> bool {
-        matches!(
-            self,
-            StateScope::SystemObject | StateScope::SystemInvocation
-        )
-    }
-}
-
 /// How much of an action the runtime records.
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
 pub enum RecordLevel {

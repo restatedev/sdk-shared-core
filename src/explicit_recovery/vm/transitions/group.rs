@@ -60,7 +60,9 @@ pub(super) fn record_fields(
 }
 
 pub(super) fn check_scope(start_info: &StartInfo, scope: StateScope) -> Result<(), Error> {
-    if scope.is_object() && start_info.key.is_empty() {
+    if matches!(scope, StateScope::UserObject | StateScope::SystemObject)
+        && start_info.key.is_empty()
+    {
         return Err(object_state_without_key());
     }
     Ok(())
