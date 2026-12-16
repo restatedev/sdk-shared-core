@@ -1,5 +1,6 @@
 mod async_result;
 mod calls;
+mod ephemeral_get_request_claims;
 mod ephemeral_state_get;
 mod explicit_recovery;
 mod failures;
@@ -304,6 +305,7 @@ pub fn start_message(known_entries: u32) -> StartMessage {
         scope: None,
         limit_key: None,
         idempotency_key: None,
+        features: vec![],
     }
 }
 

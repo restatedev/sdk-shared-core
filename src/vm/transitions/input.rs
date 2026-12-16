@@ -6,7 +6,10 @@ use crate::vm::errors::{
     input_closed_while_waiting_entries, known_entries_is_zero, unexpected_input_message,
     BadEagerStateKeyError,
 };
-use crate::vm::transitions::{NewGetStateEphemeralNotificationMessage, Transition};
+use crate::vm::transitions::{
+    NewGetRequestClaimsEphemeralNotificationMessage, NewGetStateEphemeralNotificationMessage,
+    Transition,
+};
 use crate::vm::{errors, State};
 use crate::{Error, Version};
 use bytes::Bytes;
@@ -28,6 +31,10 @@ impl Transition<Context, NewMessage> for State {
             MessageType::GetStateEphemeralNotification => {
                 self.transition(context, NewGetStateEphemeralNotificationMessage(msg))
             }
+            MessageType::GetRequestClaimsEphemeralNotification => self.transition(
+                context,
+                NewGetRequestClaimsEphemeralNotificationMessage(msg),
+            ),
             _ => Err(unexpected_input_message())?,
         }
     }
@@ -57,6 +64,7 @@ impl Transition<Context, NewStartMessage> for State {
             scope: if is_v7 { msg.scope } else { None },
             limit_key: if is_v7 { msg.limit_key } else { None },
             idempotency_key: if is_v7 { msg.idempotency_key } else { None },
+            features: msg.features,
         });
         let eager_state = EagerState::new(
             msg.partial_state,

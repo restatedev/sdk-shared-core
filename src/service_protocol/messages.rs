@@ -92,6 +92,8 @@ impl_message_traits!(AwaitingOn: core);
 impl_message_traits!(ProposeRunCompletionAck: core);
 impl_message_traits!(GetStateEphemeralCommand: core);
 impl_message_traits!(GetStateEphemeralNotification: core);
+impl_message_traits!(GetRequestClaimsEphemeralCommand: core);
+impl_message_traits!(GetRequestClaimsEphemeralNotification: core);
 
 /// Encodes the wrapped message with the provided flags
 pub(crate) struct WithFlags<'a, M>(pub(crate) &'a M, pub(crate) &'a [MessageFlags]);
@@ -1096,6 +1098,14 @@ impl From<&Error> for ErrorMessage {
                 // Saturate if duration is too large
                 u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             behavior: i32::from(value.behavior),
+            metadata: value
+                .metadata
+                .iter()
+                .map(|(key, value)| FailureMetadata {
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+                .collect(),
         }
     }
 }

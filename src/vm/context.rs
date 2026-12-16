@@ -1,8 +1,10 @@
 use crate::error::CommandMetadata;
+use crate::service_protocol::messages::Feature;
 use crate::service_protocol::messages::{
     NamedCommandMessage, RestateEncodableMessage, RestateMessage,
 };
 use crate::service_protocol::{Encoder, MessageType, Version};
+use crate::vm::ephemeral_commands::EphemeralCommands;
 use crate::{AwaitingOnPolicy, CommandRelationship, EntryRetryInfo, SignalDelivery};
 use bytes::Bytes;
 use bytes_utils::SegmentedBuf;
@@ -21,6 +23,9 @@ pub(crate) struct StartInfo {
     pub(crate) scope: Option<String>,
     pub(crate) limit_key: Option<String>,
     pub(crate) idempotency_key: Option<String>,
+    /// The features supported in this attempt, beyond the version's baseline, as the runtime sent them.
+    /// Unknown numbers are kept, they just never match a [Feature].
+    pub(crate) features: Vec<i32>,
 }
 
 pub(crate) struct Journal {
@@ -234,11 +239,20 @@ pub(crate) struct Context {
     pub(crate) non_deterministic_checks_ignore_payload_equality: bool,
     pub(crate) awaiting_on_policy: AwaitingOnPolicy,
     pub(crate) signal_delivery: SignalDelivery,
+
+    /// Ephemeral commands are scoped to the attempt, and are not affected by the replaying -> processing transition.
+    pub(crate) ephemeral_commands: EphemeralCommands,
 }
 
 impl Context {
     pub(crate) fn start_info(&self) -> Option<&StartInfo> {
         self.start_info.as_ref()
+    }
+
+    pub(crate) fn is_feature_supported(&self, feature: Feature) -> bool {
+        // No version has a feature in its baseline yet.
+        self.start_info()
+            .is_some_and(|start_info| start_info.features.contains(&i32::from(feature)))
     }
 
     pub(crate) fn expect_start_info(&self) -> &StartInfo {

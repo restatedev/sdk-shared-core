@@ -39,6 +39,22 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                     // We're good, let's give back control to user code
                     return Ok((self, Ok(AwaitResponse::AnyCompleted)));
                 };
+
+                // Some ephemeral command is waiting for its notification:
+                // the user code might be awaiting it, so wait for it before checking the journal mismatch below.
+                if context.ephemeral_commands.has_in_flight() {
+                    if context.input_is_closed {
+                        // Same as in processing, this notification will never arrive now.
+                        return Err(input_closed_while_waiting_ephemeral_notifications());
+                    }
+                    return Ok((
+                        self,
+                        Ok(AwaitResponse::WaitingExternalProgress {
+                            waiting_input: true,
+                            waiting_run_proposal: false,
+                        }),
+                    ));
+                }
                 // This assertion proves the user mutated the code, adding an await point.
                 //
                 // Proof by contradiction:
@@ -108,7 +124,6 @@ impl TransitionAndReturn<Context, DoProgress> for State {
             State::Processing {
                 ref mut async_results,
                 ref mut run_state,
-                ref ephemeral_commands,
                 ..
             } => {
                 let ResolveFutureResult::WaitExternalInput(PendingFuture {
@@ -135,7 +150,7 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                     // Some ephemeral command is waiting for its notification, which will never arrive now.
                     // Suspending is not an option, as the response is not recorded:
                     // the user code waiting for it (e.g. a run closure) would just hang forever.
-                    if ephemeral_commands.has_in_flight() {
+                    if context.ephemeral_commands.has_in_flight() {
                         return Err(input_closed_while_waiting_ephemeral_notifications());
                     }
 
