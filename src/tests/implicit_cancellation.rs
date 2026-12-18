@@ -635,3 +635,119 @@ fn saga_compensation_call_is_not_cancelled() {
     );
     assert_eq!(output.next(), None);
 }
+
+// https://github.com/restatedev/sdk-shared-core/issues/132
+#[test]
+fn pending_cancel_is_observed_before_other_notifications() {
+    let mut output = VMTestCase::new()
+        .input(start_message(1))
+        .input(input_entry_message(b"my-data"))
+        .run_without_closing_input(|vm, encoder| {
+            vm.sys_input().unwrap();
+
+            let sleep_handle = vm
+                .sys_sleep(String::new(), Duration::from_secs(1), None)
+                .unwrap();
+
+            // Cancel and sleep completion arrive before the call's invocation id
+            vm.notify_input(encoder.encode(&cancel_signal_notification()));
+            vm.notify_input(encoder.encode(&SleepCompletionNotificationMessage {
+                completion_id: 1,
+                void: Some(Default::default()),
+            }));
+
+            let call_handle = vm
+                .sys_call(
+                    Target {
+                        service: "MySvc".to_string(),
+                        handler: "MyHandler".to_string(),
+                        key: None,
+                        idempotency_key: None,
+                        scope: None,
+                        limit_key: None,
+                        headers: Vec::new(),
+                    },
+                    Bytes::new(),
+                    None,
+                    PayloadOptions::default(),
+                )
+                .unwrap();
+            let race = || {
+                UnresolvedFuture::FirstCompleted(vec![
+                    UnresolvedFuture::Single(sleep_handle),
+                    UnresolvedFuture::Single(call_handle.call_notification_handle),
+                ])
+            };
+
+            // Waits for the invocation id to complete the cancellation
+            assert_that!(
+                vm.do_await(race()),
+                ok(pat!(AwaitResponse::WaitingExternalProgress { .. }))
+            );
+
+            // The sleep completion must not be observable before the cancel
+            assert!(!vm.is_completed(sleep_handle));
+            assert_eq!(vm.take_notification(sleep_handle).unwrap(), None);
+
+            vm.notify_input(
+                encoder.encode(&CallInvocationIdCompletionNotificationMessage {
+                    completion_id: 2,
+                    invocation_id: "my-id".to_string(),
+                }),
+            );
+            assert!(!vm.is_completed(sleep_handle));
+            assert_eq!(vm.take_notification(sleep_handle).unwrap(), None);
+
+            assert_eq!(
+                vm.do_await(race()).unwrap(),
+                AwaitResponse::CancelSignalReceived
+            );
+
+            // Once the cancel is observed, the sleep completion becomes observable
+            assert!(vm.is_completed(sleep_handle));
+            assert_eq!(
+                vm.take_notification(sleep_handle).unwrap(),
+                Some(Value::Void)
+            );
+
+            vm.sys_end().unwrap();
+        });
+
+    assert_that!(
+        output.next_decoded::<SleepCommandMessage>().unwrap(),
+        pat!(SleepCommandMessage {
+            result_completion_id: eq(1)
+        })
+    );
+    assert_that!(
+        output.next_decoded::<CallCommandMessage>().unwrap(),
+        pat!(CallCommandMessage {
+            service_name: eq("MySvc"),
+            handler_name: eq("MyHandler"),
+            invocation_id_notification_idx: eq(2),
+            result_completion_id: eq(3),
+        })
+    );
+    assert_that!(
+        output.next_decoded::<AwaitingOnMessage>().unwrap(),
+        pat!(AwaitingOnMessage {
+            awaiting_on: some(pat!(messages::Future {
+                waiting_completions: eq(vec![2])
+            }))
+        })
+    );
+    assert_eq!(
+        output.next_decoded::<SendSignalCommandMessage>().unwrap(),
+        SendSignalCommandMessage {
+            target_invocation_id: "my-id".to_string(),
+            signal_id: Some(send_signal_command_message::SignalId::Idx(CANCEL_SIGNAL_ID)),
+            result: Some(send_signal_command_message::Result::Void(Default::default())),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        output.next_decoded::<EndMessage>().unwrap(),
+        EndMessage::default()
+    );
+    assert_eq!(output.next(), None);
+}

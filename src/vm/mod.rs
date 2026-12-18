@@ -213,6 +213,12 @@ impl CoreVM {
     fn is_processing(&self) -> bool {
         matches!(&self.last_transition, Ok(State::Processing { .. }))
     }
+
+    fn has_cancel_pending(&self, handle: NotificationHandle) -> bool {
+        self.is_implicit_cancellation_enabled()
+            && handle != CANCEL_NOTIFICATION_HANDLE
+            && self._is_completed(CANCEL_NOTIFICATION_HANDLE)
+    }
 }
 
 impl fmt::Debug for CoreVM {
@@ -465,6 +471,9 @@ impl super::VM for CoreVM {
         ret
     )]
     fn is_completed(&self, handle: NotificationHandle) -> bool {
+        if self.has_cancel_pending(handle) {
+            return false;
+        }
         self._is_completed(handle)
     }
 
@@ -569,6 +578,10 @@ impl super::VM for CoreVM {
         ret
     )]
     fn take_notification(&mut self, handle: NotificationHandle) -> VMResult<Option<Value>> {
+        if self.has_cancel_pending(handle) {
+            // The cancel must be observed first, through do_await.
+            return Ok(None);
+        }
         match self.do_transition(TakeNotification(handle)) {
             Ok(Ok(Some(value))) => {
                 if self.is_implicit_cancellation_enabled() {
