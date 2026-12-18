@@ -166,6 +166,25 @@ pub struct Target {
     /// Limit key for the invocation. Only valid if `scope` is set. If present, must be non-empty. Since V7.
     pub limit_key: Option<String>,
     pub headers: Vec<Header>,
+    /// Deployment the callee runs on. Anything other than [DeploymentAffinity::None] requires V9.
+    pub affinity: DeploymentAffinity,
+}
+
+/// Deployment a call or send runs on.
+///
+/// Affinity applies only when the callee starts: once it runs on a deployment, it stays on it.
+/// It applies only to the callee itself, not to the invocations the callee calls or sends to.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum DeploymentAffinity {
+    /// Run on the latest deployment of the called service.
+    #[default]
+    None,
+    /// Run on the caller's deployment if it serves the called handler with a compatible service protocol version,
+    /// otherwise on the latest deployment of the called service.
+    Preferred,
+    /// Run only on the caller's deployment. If it doesn't serve the called handler with a compatible service protocol version,
+    /// the callee fails without retrying.
+    Required,
 }
 
 pub const CANCEL_NOTIFICATION_HANDLE: NotificationHandle = NotificationHandle(1);

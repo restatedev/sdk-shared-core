@@ -142,6 +142,7 @@ fn target() -> Target {
         scope: None,
         limit_key: None,
         headers: vec![],
+        affinity: crate::DeploymentAffinity::None,
     }
 }
 

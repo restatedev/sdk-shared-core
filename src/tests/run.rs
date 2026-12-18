@@ -805,7 +805,7 @@ mod v7_with_ack {
                     waiting_signals: eq(vec![1]),
                     combinator_type: eq(messages::CombinatorType::FirstCompleted as i32)
                 })),
-                not_suspendable: eq(false)
+                executing_side_effects: eq(false)
             })
         );
         assert_eq!(output.next(), None);

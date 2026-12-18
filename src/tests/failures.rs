@@ -208,6 +208,7 @@ mod journal_mismatch {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::from_static(b"456"),
                     None,
@@ -329,6 +330,7 @@ mod journal_mismatch {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::from_static(b"456"),
                     None,
@@ -483,6 +485,7 @@ mod journal_mismatch {
                     scope: None,
                     limit_key: None,
                     headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::None,
                 },
                 // NOTE: this is different payload!
                 Bytes::from_static(b"456"),
@@ -501,6 +504,7 @@ mod journal_mismatch {
                     scope: None,
                     limit_key: None,
                     headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::None,
                 },
                 // NOTE: this is different payload!
                 Bytes::from_static(b"456"),
@@ -560,6 +564,7 @@ mod journal_mismatch {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     // Different bytes than recorded, but current side is flagged.
                     Bytes::from_static(b"456"),
@@ -606,6 +611,7 @@ mod journal_mismatch {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     // Different bytes than recorded, but marked as unstable.
                     Bytes::from_static(b"456"),
