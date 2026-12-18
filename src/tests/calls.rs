@@ -30,6 +30,7 @@ fn call_then_get_invocation_id_then_cancel_invocation() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     None,
@@ -102,6 +103,7 @@ fn send_then_get_invocation_id_then_cancel_invocation() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     None,
@@ -170,6 +172,7 @@ fn call_with_scope_and_limit_key_propagates_to_message() {
                     scope: Some("tenant-a".to_string()),
                     limit_key: Some("user-42".to_string()),
                     headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::None,
                 },
                 Bytes::new(),
                 None,
@@ -208,6 +211,7 @@ fn send_with_scope_and_limit_key_propagates_to_message() {
                     scope: Some("tenant-a".to_string()),
                     limit_key: Some("user-42".to_string()),
                     headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::None,
                 },
                 Bytes::new(),
                 None,
@@ -247,6 +251,7 @@ fn send_with_out_of_bounds_delay_fails() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     Some(Duration::MAX),
@@ -285,6 +290,7 @@ fn call_with_empty_scope_errors() {
                 scope: Some(String::new()),
                 limit_key: None,
                 headers: Vec::new(),
+                affinity: crate::DeploymentAffinity::None,
             },
             Bytes::new(),
             None,
@@ -314,6 +320,7 @@ fn call_with_empty_limit_key_errors() {
                 scope: Some("tenant-a".to_string()),
                 limit_key: Some(String::new()),
                 headers: Vec::new(),
+                affinity: crate::DeploymentAffinity::None,
             },
             Bytes::new(),
             None,
@@ -343,6 +350,7 @@ fn call_with_scope_on_v6_returns_unsupported_feature() {
                 scope: Some("tenant-a".to_string()),
                 limit_key: None,
                 headers: Vec::new(),
+                affinity: crate::DeploymentAffinity::None,
             },
             Bytes::new(),
             None,
@@ -375,6 +383,7 @@ fn call_with_limit_key_on_v6_returns_unsupported_feature() {
                 scope: None,
                 limit_key: Some("user-42".to_string()),
                 headers: Vec::new(),
+                affinity: crate::DeploymentAffinity::None,
             },
             Bytes::new(),
             None,
@@ -385,5 +394,185 @@ fn call_with_limit_key_on_v6_returns_unsupported_feature() {
     assert_eq!(
         err.code,
         crate::vm::errors::codes::UNSUPPORTED_FEATURE.code()
+    );
+}
+
+#[test]
+fn call_with_affinity_propagates_to_message() {
+    let mut output = VMTestCase::new()
+        .input(start_message(1))
+        .input(input_entry_message(b"my-data"))
+        .run(|vm| {
+            vm.sys_input().unwrap();
+
+            vm.sys_call(
+                Target {
+                    service: "MySvc".to_string(),
+                    handler: "MyHandler".to_string(),
+                    key: None,
+                    idempotency_key: None,
+                    scope: None,
+                    limit_key: None,
+                    headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::Required,
+                },
+                Bytes::new(),
+                None,
+                PayloadOptions::default(),
+            )
+            .unwrap();
+
+            vm.sys_end().unwrap();
+        });
+
+    assert_that!(
+        output.next_decoded::<CallCommandMessage>().unwrap(),
+        pat!(CallCommandMessage {
+            service_name: eq("MySvc"),
+            handler_name: eq("MyHandler"),
+            affinity: eq(crate::service_protocol::messages::DeploymentAffinity::Required as i32),
+        })
+    );
+}
+
+#[test]
+fn send_with_affinity_propagates_to_message() {
+    let mut output = VMTestCase::new()
+        .input(start_message(1))
+        .input(input_entry_message(b"my-data"))
+        .run(|vm| {
+            vm.sys_input().unwrap();
+
+            vm.sys_send(
+                Target {
+                    service: "MySvc".to_string(),
+                    handler: "MyHandler".to_string(),
+                    key: None,
+                    idempotency_key: None,
+                    scope: None,
+                    limit_key: None,
+                    headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::Preferred,
+                },
+                Bytes::new(),
+                None,
+                None,
+                PayloadOptions::default(),
+            )
+            .unwrap();
+
+            vm.sys_end().unwrap();
+        });
+
+    assert_that!(
+        output.next_decoded::<OneWayCallCommandMessage>().unwrap(),
+        pat!(OneWayCallCommandMessage {
+            service_name: eq("MySvc"),
+            handler_name: eq("MyHandler"),
+            affinity: eq(crate::service_protocol::messages::DeploymentAffinity::Preferred as i32),
+        })
+    );
+}
+
+#[test]
+fn call_with_affinity_on_v8_returns_unsupported_feature() {
+    let mut vm = CoreVM::mock_init(Version::V8);
+    let encoder = Encoder::new(Version::V8);
+    vm.notify_input(encoder.encode(&start_message(1)));
+    vm.notify_input(encoder.encode(&input_entry_message(b"my-data")));
+    vm.notify_input_closed();
+    vm.sys_input().unwrap();
+
+    let err = vm
+        .sys_call(
+            Target {
+                service: "MySvc".to_string(),
+                handler: "MyHandler".to_string(),
+                key: None,
+                idempotency_key: None,
+                scope: None,
+                limit_key: None,
+                headers: Vec::new(),
+                affinity: crate::DeploymentAffinity::Preferred,
+            },
+            Bytes::new(),
+            None,
+            PayloadOptions::default(),
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        err.code,
+        crate::vm::errors::codes::UNSUPPORTED_FEATURE.code()
+    );
+}
+
+#[test]
+fn send_with_affinity_on_v8_returns_unsupported_feature() {
+    let mut vm = CoreVM::mock_init(Version::V8);
+    let encoder = Encoder::new(Version::V8);
+    vm.notify_input(encoder.encode(&start_message(1)));
+    vm.notify_input(encoder.encode(&input_entry_message(b"my-data")));
+    vm.notify_input_closed();
+    vm.sys_input().unwrap();
+
+    let err = vm
+        .sys_send(
+            Target {
+                service: "MySvc".to_string(),
+                handler: "MyHandler".to_string(),
+                key: None,
+                idempotency_key: None,
+                scope: None,
+                limit_key: None,
+                headers: Vec::new(),
+                affinity: crate::DeploymentAffinity::Required,
+            },
+            Bytes::new(),
+            None,
+            None,
+            PayloadOptions::default(),
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        err.code,
+        crate::vm::errors::codes::UNSUPPORTED_FEATURE.code()
+    );
+}
+
+#[test]
+fn call_with_none_affinity_on_v8_succeeds() {
+    let mut output = VMTestCase::with_version(Version::V8)
+        .input(start_message(1))
+        .input(input_entry_message(b"my-data"))
+        .run(|vm| {
+            vm.sys_input().unwrap();
+
+            vm.sys_call(
+                Target {
+                    service: "MySvc".to_string(),
+                    handler: "MyHandler".to_string(),
+                    key: None,
+                    idempotency_key: None,
+                    scope: None,
+                    limit_key: None,
+                    headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::None,
+                },
+                Bytes::new(),
+                None,
+                PayloadOptions::default(),
+            )
+            .unwrap();
+
+            vm.sys_end().unwrap();
+        });
+
+    assert_that!(
+        output.next_decoded::<CallCommandMessage>().unwrap(),
+        pat!(CallCommandMessage {
+            affinity: eq(crate::service_protocol::messages::DeploymentAffinity::None as i32),
+        })
     );
 }

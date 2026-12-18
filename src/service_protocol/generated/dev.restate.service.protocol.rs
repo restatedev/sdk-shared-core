@@ -189,10 +189,9 @@ pub struct AwaitingOnMessage {
     /// Describes the await point.
     #[prost(message, optional, tag = "1")]
     pub awaiting_on: ::core::option::Option<Future>,
-    /// This is set true by the SDK if useful work was detected, and we dont want to be suspended.
-    /// The server treats this as a hint.
+    /// True if any of the notifications the SDK is awaiting on are side effects the SDK is currently executing.
     #[prost(bool, tag = "2")]
-    pub not_suspendable: bool,
+    pub executing_side_effects: bool,
 }
 ///
 /// This message will only ever be sent as response to ProposeRunCompletionMessage, and will be sent only in the PROCESSING phase of the protocol, never during REPLAY.
@@ -646,6 +645,10 @@ pub struct CallCommandMessage {
     pub result_completion_id: u32,
     #[prost(string, tag = "12")]
     pub name: ::prost::alloc::string::String,
+    /// Deployment the callee runs on.
+    /// Since V9.
+    #[prost(enumeration = "DeploymentAffinity", tag = "13")]
+    pub affinity: i32,
 }
 /// Notification for CallCommandMessage and OneWayCallCommandMessage
 /// Type: 0x8000 + E
@@ -718,6 +721,10 @@ pub struct OneWayCallCommandMessage {
     pub invocation_id_notification_idx: u32,
     #[prost(string, tag = "12")]
     pub name: ::prost::alloc::string::String,
+    /// Deployment the callee runs on.
+    /// Since V9.
+    #[prost(enumeration = "DeploymentAffinity", tag = "13")]
+    pub affinity: i32,
 }
 /// Completable: No
 /// Fallible: Yes
@@ -1083,6 +1090,9 @@ pub enum ServiceProtocolVersion {
     /// Added:
     /// * Ephemeral commands: GetStateEphemeralCommandMessage and GetStateEphemeralNotificationMessage
     V8 = 8,
+    /// Added:
+    /// * CallCommandMessage.affinity and OneWayCallCommandMessage.affinity
+    V9 = 9,
 }
 impl ServiceProtocolVersion {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1100,6 +1110,7 @@ impl ServiceProtocolVersion {
             Self::V6 => "V6",
             Self::V7 => "V7",
             Self::V8 => "V8",
+            Self::V9 => "V9",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1114,6 +1125,7 @@ impl ServiceProtocolVersion {
             "V6" => Some(Self::V6),
             "V7" => Some(Self::V7),
             "V8" => Some(Self::V8),
+            "V9" => Some(Self::V9),
             _ => None,
         }
     }
@@ -1197,6 +1209,46 @@ impl ErrorBehavior {
             "RETRY" => Some(Self::Retry),
             "PAUSE" => Some(Self::Pause),
             "FAIL" => Some(Self::Fail),
+            _ => None,
+        }
+    }
+}
+/// Deployment a call or send runs on.
+///
+/// Affinity applies only when the callee starts: once it runs on a deployment, it stays on it.
+/// It applies only to the callee itself, not to the invocations the callee calls or sends to.
+#[allow(dead_code)]
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DeploymentAffinity {
+    /// Run on the latest deployment of the called service.
+    None = 0,
+    /// Run on the caller's deployment if it serves the called handler with a compatible service protocol version,
+    /// otherwise on the latest deployment of the called service.
+    Preferred = 1,
+    /// Run only on the caller's deployment. If it doesn't serve the called handler with a compatible service protocol version,
+    /// the callee fails without retrying.
+    Required = 2,
+}
+impl DeploymentAffinity {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::None => "DEPLOYMENT_AFFINITY_NONE",
+            Self::Preferred => "DEPLOYMENT_AFFINITY_PREFERRED",
+            Self::Required => "DEPLOYMENT_AFFINITY_REQUIRED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DEPLOYMENT_AFFINITY_NONE" => Some(Self::None),
+            "DEPLOYMENT_AFFINITY_PREFERRED" => Some(Self::Preferred),
+            "DEPLOYMENT_AFFINITY_REQUIRED" => Some(Self::Required),
             _ => None,
         }
     }

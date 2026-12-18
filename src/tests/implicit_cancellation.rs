@@ -29,6 +29,7 @@ fn call_then_get_invocation_id_then_cancel() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     None,
@@ -109,6 +110,7 @@ fn call_then_cancel() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     None,
@@ -170,6 +172,7 @@ fn call_then_cancel_without_invocation_id() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     None,
@@ -233,6 +236,7 @@ fn call_then_then_cancel_disabling_children_cancellation() {
                     scope: None,
                     limit_key: None,
                     headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::None,
                 },
                 Bytes::new(),
                 None,
@@ -288,6 +292,7 @@ fn disabled_implicit_cancellation() {
                     scope: None,
                     limit_key: None,
                     headers: Vec::new(),
+                    affinity: crate::DeploymentAffinity::None,
                 },
                 Bytes::new(),
                 None,
@@ -374,6 +379,7 @@ fn replay_while_cancelling() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     None,
@@ -391,6 +397,7 @@ fn replay_while_cancelling() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::new(),
                     None,
@@ -463,6 +470,7 @@ fn saga_compensation_call_is_not_cancelled() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::from_static(b"flight"),
                     None,
@@ -509,6 +517,7 @@ fn saga_compensation_call_is_not_cancelled() {
                         scope: None,
                         limit_key: None,
                         headers: Vec::new(),
+                        affinity: crate::DeploymentAffinity::None,
                     },
                     Bytes::from_static(b"flight"),
                     None,
@@ -612,7 +621,7 @@ fn saga_compensation_call_is_not_cancelled() {
                 nested_futures: empty(),
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            not_suspendable: eq(false)
+            executing_side_effects: eq(false)
         })
     );
     // Finally, the output. No SendSignalCommandMessage targeting "unreserve-invocation-id".

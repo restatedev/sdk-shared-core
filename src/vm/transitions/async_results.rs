@@ -180,7 +180,7 @@ impl TransitionAndReturn<Context, DoProgress> for State {
                             async_results.resolve_unresolved_future(unresolved_future),
                         ),
                         // We mark ourselves not suspendable only if we're doing useful run work, see above.
-                        not_suspendable: waiting_useful_run_work,
+                        executing_side_effects: waiting_useful_run_work,
                     })
                 } else {
                     // Not sending the AwaitingOnMesssage is implicitly interpreted by the runtime as not suspendable.

@@ -17,7 +17,7 @@ use crate::vm::run_state::RunState;
 use crate::vm::transitions::*;
 use crate::{
     AttachInvocationTarget, AwaitResponse, AwakeableHandle, CallHandle, CommandRelationship,
-    EphemeralCompletionId, Error, Header, ImplicitCancellationOption, Input,
+    DeploymentAffinity, EphemeralCompletionId, Error, Header, ImplicitCancellationOption, Input,
     NonDeterministicChecksOption, NonEmptyValue, NotificationHandle, PayloadOptions, ResponseHead,
     RetryPolicy, RunExitResult, RunHandle, SendHandle, Target, TerminalFailure, UnresolvedFuture,
     VMOptions, VMResult, Value, CANCEL_NOTIFICATION_HANDLE,
@@ -845,6 +845,9 @@ impl super::VM for CoreVM {
         if target.limit_key.is_some() {
             self.verify_feature_support("limit key", Version::V7)?;
         }
+        if target.affinity != DeploymentAffinity::None {
+            self.verify_feature_support("deployment affinity", Version::V9)?;
+        }
 
         let call_invocation_id_completion_id =
             self.context.journal.next_completion_notification_id();
@@ -858,6 +861,9 @@ impl super::VM for CoreVM {
                 idempotency_key: target.idempotency_key,
                 scope: target.scope,
                 limit_key: target.limit_key,
+                affinity: crate::service_protocol::messages::DeploymentAffinity::from(
+                    target.affinity,
+                ) as i32,
                 headers: target
                     .headers
                     .into_iter()
@@ -940,6 +946,9 @@ impl super::VM for CoreVM {
         if target.limit_key.is_some() {
             self.verify_feature_support("limit key", Version::V7)?;
         }
+        if target.affinity != DeploymentAffinity::None {
+            self.verify_feature_support("deployment affinity", Version::V9)?;
+        }
         let invoke_time = match u64::try_from(delay.unwrap_or_default().as_millis()) {
             Ok(d) => d,
             Err(e) => {
@@ -957,6 +966,9 @@ impl super::VM for CoreVM {
                 idempotency_key: target.idempotency_key,
                 scope: target.scope,
                 limit_key: target.limit_key,
+                affinity: crate::service_protocol::messages::DeploymentAffinity::from(
+                    target.affinity,
+                ) as i32,
                 headers: target
                     .headers
                     .into_iter()

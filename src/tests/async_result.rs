@@ -15,6 +15,7 @@ fn greeter_target() -> Target {
         scope: None,
         limit_key: None,
         headers: Vec::new(),
+        affinity: crate::DeploymentAffinity::None,
     }
 }
 
@@ -167,7 +168,7 @@ fn await_twice_the_same_handle() {
                     nested_futures: empty(),
                     combinator_type: eq(CombinatorType::FirstCompleted as i32)
                 })),
-                not_suspendable: eq(false)
+                executing_side_effects: eq(false)
             })
         );
     }
@@ -301,7 +302,7 @@ mod do_await {
             let reduced = self.translate_to_handles(reduced);
             let expected_awaiting_on_msg = AwaitingOnMessage {
                 awaiting_on: Some(self.vm.resolve_unresolved_future(reduced)),
-                not_suspendable: false,
+                executing_side_effects: false,
             };
 
             // This should not perform any mutations.
@@ -773,7 +774,7 @@ fn awaiting_on_shrinks_across_calls() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            not_suspendable: eq(false)
+            executing_side_effects: eq(false)
         })
     );
 
@@ -789,7 +790,7 @@ fn awaiting_on_shrinks_across_calls() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            not_suspendable: eq(false)
+            executing_side_effects: eq(false)
         })
     );
 
@@ -807,7 +808,7 @@ fn awaiting_on_shrinks_across_calls() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            not_suspendable: eq(false)
+            executing_side_effects: eq(false)
         })
     );
 
@@ -830,9 +831,9 @@ fn awaiting_on_shrinks_across_calls() {
 }
 
 /// all_completed(run, awakeable), with the run proposed and waiting for its ack.
-/// With SendAlways, AwaitingOn is not_suspendable only once the future can be resolved by the run ack alone.
+/// With SendAlways, AwaitingOn is executing_side_effects only once the future can be resolved by the run ack alone.
 #[test]
-fn awaiting_on_not_suspendable_when_resolvable_by_run_acks() {
+fn awaiting_on_executing_side_effects_when_resolvable_by_run_acks() {
     let mut output = VMTestCase::with_vm_options(VMOptions {
         // DontSendWhenExecutingRun wouldn't send AwaitingOn at all when resolvable by run acks
         awaiting_on_policy: AwaitingOnPolicy::SendAlways,
@@ -903,7 +904,7 @@ fn awaiting_on_not_suspendable_when_resolvable_by_run_acks() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            not_suspendable: eq(false)
+            executing_side_effects: eq(false)
         })
     );
 
@@ -920,7 +921,7 @@ fn awaiting_on_not_suspendable_when_resolvable_by_run_acks() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            not_suspendable: eq(true)
+            executing_side_effects: eq(true)
         })
     );
     assert_eq!(output.next(), None);
@@ -999,7 +1000,7 @@ fn awaiting_on_not_sent_when_resolvable_by_run_acks_with_default_policy() {
                 })],
                 combinator_type: eq(CombinatorType::FirstCompleted as i32)
             })),
-            not_suspendable: eq(false)
+            executing_side_effects: eq(false)
         })
     );
 

@@ -271,6 +271,7 @@ impl CommandMessageHeaderEq for CallCommandMessage {
             && self.idempotency_key == other.idempotency_key
             && self.scope == other.scope
             && self.limit_key == other.limit_key
+            && self.affinity == other.affinity
             && self.invocation_id_notification_idx == other.invocation_id_notification_idx
             && self.result_completion_id == other.result_completion_id
             && self.name == other.name
@@ -290,6 +291,7 @@ impl CommandMessageHeaderEq for OneWayCallCommandMessage {
             && self.idempotency_key == other.idempotency_key
             && self.scope == other.scope
             && self.limit_key == other.limit_key
+            && self.affinity == other.affinity
             && self.invocation_id_notification_idx == other.invocation_id_notification_idx
             && self.name == other.name
     }
@@ -668,6 +670,14 @@ impl CommandMessageHeaderDiff for CallCommandMessage {
             )?;
         }
 
+        if self.affinity != expected.affinity {
+            f.write_diff(
+                "affinity",
+                DisplayDeploymentAffinity(self.affinity),
+                DisplayDeploymentAffinity(expected.affinity),
+            )?;
+        }
+
         if self.invocation_id_notification_idx != expected.invocation_id_notification_idx {
             f.write_diff(
                 "invocation_id_notification_idx",
@@ -739,6 +749,14 @@ impl CommandMessageHeaderDiff for OneWayCallCommandMessage {
                 "limit_key",
                 DisplayOptionalString(&self.limit_key),
                 DisplayOptionalString(&expected.limit_key),
+            )?;
+        }
+
+        if self.affinity != expected.affinity {
+            f.write_diff(
+                "affinity",
+                DisplayDeploymentAffinity(self.affinity),
+                DisplayDeploymentAffinity(expected.affinity),
             )?;
         }
 
@@ -964,6 +982,27 @@ impl<'a> fmt::Display for DisplayOptionalString<'a> {
         match self.0 {
             None => write!(f, "<empty>"),
             Some(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+struct DisplayDeploymentAffinity(i32);
+
+impl fmt::Display for DisplayDeploymentAffinity {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match DeploymentAffinity::try_from(self.0) {
+            Ok(a) => write!(f, "{}", a.as_str_name()),
+            Err(_) => write!(f, "<unknown {}>", self.0),
+        }
+    }
+}
+
+impl From<crate::DeploymentAffinity> for DeploymentAffinity {
+    fn from(value: crate::DeploymentAffinity) -> Self {
+        match value {
+            crate::DeploymentAffinity::None => DeploymentAffinity::None,
+            crate::DeploymentAffinity::Preferred => DeploymentAffinity::Preferred,
+            crate::DeploymentAffinity::Required => DeploymentAffinity::Required,
         }
     }
 }
