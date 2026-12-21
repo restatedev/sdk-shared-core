@@ -4,10 +4,11 @@ use crate::error::CommandMetadata;
 use crate::service_protocol::messages::start_message::StateEntry;
 use crate::service_protocol::messages::{
     complete_awakeable_command_message, complete_promise_command_message, output_command_message,
-    CallCommandMessage, CommandMessageHeaderDiff, CompleteAwakeableCommandMessage,
-    CompletePromiseCommandMessage, EndMessage, ErrorBehavior, ErrorMessage,
-    GetEagerStateCommandMessage, GetLazyStateCommandMessage, OneWayCallCommandMessage,
-    OutputCommandMessage, SetStateCommandMessage, StartMessage,
+    send_signal_command_message, CallCommandMessage, CommandMessageHeaderDiff,
+    CompleteAwakeableCommandMessage, CompletePromiseCommandMessage, EndMessage, ErrorBehavior,
+    ErrorMessage, GetEagerStateCommandMessage, GetLazyStateCommandMessage,
+    OneWayCallCommandMessage, OutputCommandMessage, SendSignalCommandMessage,
+    SetStateCommandMessage, StartMessage,
 };
 use crate::service_protocol::MessageType;
 use std::fmt;
@@ -214,6 +215,43 @@ mod journal_mismatch {
                     None,
                     None,
                     PayloadOptions::default(),
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn complete_signal_mismatch() {
+        expect_mismatch_on_replay(
+            SendSignalCommandMessage {
+                target_invocation_id: "inv-1".to_owned(),
+                signal_id: Some(send_signal_command_message::SignalId::Name(
+                    "my-signal".to_owned(),
+                )),
+                result: Some(send_signal_command_message::Result::Value(
+                    messages::Value {
+                        content: Bytes::from_static(b"123"),
+                    },
+                )),
+                ..Default::default()
+            },
+            SendSignalCommandMessage {
+                target_invocation_id: "inv-1".to_owned(),
+                signal_id: Some(send_signal_command_message::SignalId::Name(
+                    "my-signal".to_owned(),
+                )),
+                result: Some(send_signal_command_message::Result::Value(
+                    messages::Value {
+                        content: Bytes::from_static(b"456"),
+                    },
+                )),
+                ..Default::default()
+            },
+            |vm| {
+                vm.sys_complete_signal(
+                    "inv-1".to_owned(),
+                    "my-signal".to_owned(),
+                    NonEmptyValue::Success(Bytes::from_static(b"456")),
                 )
             },
         );
@@ -524,6 +562,47 @@ mod journal_mismatch {
 
             vm.sys_state_get("STATE".to_owned(), None, PayloadOptions::default())
                 .unwrap();
+
+            vm.sys_end().unwrap();
+        });
+
+        assert_eq!(
+            output.next_decoded::<EndMessage>().unwrap(),
+            EndMessage::default()
+        );
+        assert_eq!(output.next(), None);
+    }
+
+    #[test]
+    fn complete_signal_with_payload_checks_disabled_on_vm() {
+        let mut output = VMTestCase::with_vm_options(VMOptions {
+            non_determinism_checks: NonDeterministicChecksOption::PayloadChecksDisabled,
+            ..VMOptions::default()
+        })
+        .input(start_message(2))
+        .input(input_entry_message(b"my-data"))
+        .input(SendSignalCommandMessage {
+            target_invocation_id: "inv-1".to_owned(),
+            signal_id: Some(send_signal_command_message::SignalId::Name(
+                "my-signal".to_owned(),
+            )),
+            result: Some(send_signal_command_message::Result::Value(
+                messages::Value {
+                    content: Bytes::from_static(b"123"),
+                },
+            )),
+            ..Default::default()
+        })
+        .run(|vm| {
+            vm.sys_input().unwrap();
+
+            vm.sys_complete_signal(
+                "inv-1".to_owned(),
+                "my-signal".to_owned(),
+                // NOTE: this is different payload than the one recorded in the entry!
+                NonEmptyValue::Success(Bytes::from_static(b"456")),
+            )
+            .unwrap();
 
             vm.sys_end().unwrap();
         });

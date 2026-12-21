@@ -304,7 +304,24 @@ impl NamedCommandMessage for SendSignalCommandMessage {
         self.entry_name.clone()
     }
 }
-impl_message_traits!(SendSignalCommand: command_header_eq);
+impl CommandMessageHeaderEq for SendSignalCommandMessage {
+    fn header_eq(&self, other: &Self, ignore_payload_equality: bool) -> bool {
+        if ignore_payload_equality {
+            self.target_invocation_id == other.target_invocation_id
+                && self.entry_name == other.entry_name
+                && self.signal_id == other.signal_id
+                && match (&self.result, &other.result) {
+                    (
+                        Some(send_signal_command_message::Result::Value(_)),
+                        Some(send_signal_command_message::Result::Value(_)),
+                    ) => true,
+                    (x, y) => x.eq(y),
+                }
+        } else {
+            self.eq(other)
+        }
+    }
+}
 
 impl_message_traits!(RunCommand: command eq);
 impl_message_traits!(RunCompletionNotification: notification);
