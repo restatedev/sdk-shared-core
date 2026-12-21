@@ -79,7 +79,9 @@ gen_message_type_enum!(
     AwaitingOn = 0x0006,
     ProposeRunCompletionAck = 0x0007,
     GetStateEphemeralCommand = 0x0200,
+    GetRequestClaimsEphemeralCommand = 0x0201,
     GetStateEphemeralNotification = 0x0300,
+    GetRequestClaimsEphemeralNotification = 0x0301,
     InputCommand = 0x0400,
     OutputCommand = 0x0401,
     GetLazyStateCommand = 0x0402,
@@ -295,6 +297,20 @@ mod tests {
         22
     );
 
+    roundtrip_test!(
+        get_request_claims_ephemeral_command,
+        MessageHeader::new(GetRequestClaimsEphemeralCommand, 2),
+        GetRequestClaimsEphemeralCommand,
+        2
+    );
+
+    roundtrip_test!(
+        get_request_claims_ephemeral_notification,
+        MessageHeader::new(GetRequestClaimsEphemeralNotification, 4096),
+        GetRequestClaimsEphemeralNotification,
+        4096
+    );
+
     #[test]
     fn ephemeral_message_types_ranges() {
         // Ephemeral commands live in 0x0200..0x0300, their notifications in 0x0300..0x0400,
@@ -302,6 +318,8 @@ mod tests {
         for (ty, id) in [
             (GetStateEphemeralCommand, 0x0200u16),
             (GetStateEphemeralNotification, 0x0300u16),
+            (GetRequestClaimsEphemeralCommand, 0x0201u16),
+            (GetRequestClaimsEphemeralNotification, 0x0301u16),
         ] {
             assert_eq!(u16::from(ty), id);
             assert_eq!(MessageType::try_from(id).unwrap(), ty);
