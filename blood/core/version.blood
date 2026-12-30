@@ -1,0 +1,62 @@
+/// The versions of the invocation protocol, negotiated through the request's content type.
+namespace restate;
+
+priv const CONTENT_TYPE_PREFIX: str = "application/vnd.restate.invocation."
+
+@derive(Copy, Eq, Ord)
+pub enum Version { V1, V2, V3, V4, V5, V6, V7, V8, V9 }
+
+pub const MIN_VERSION: Version = Version.V5
+pub const MAX_VERSION: Version = Version.V9
+
+/// `"V7"`.
+pub fn Version.label(version: Version) -> str {
+    match version {
+        .V1 => "V1", .V2 => "V2", .V3 => "V3", .V4 => "V4", .V5 => "V5",
+        .V6 => "V6", .V7 => "V7", .V8 => "V8", .V9 => "V9",
+    }
+}
+
+pub fn Version.content_type(version: Version) -> str {
+    match version {
+        .V1 => "application/vnd.restate.invocation.v1",
+        .V2 => "application/vnd.restate.invocation.v2",
+        .V3 => "application/vnd.restate.invocation.v3",
+        .V4 => "application/vnd.restate.invocation.v4",
+        .V5 => "application/vnd.restate.invocation.v5",
+        .V6 => "application/vnd.restate.invocation.v6",
+        .V7 => "application/vnd.restate.invocation.v7",
+        .V8 => "application/vnd.restate.invocation.v8",
+        .V9 => "application/vnd.restate.invocation.v9",
+    }
+}
+
+/// Shown as its content type.
+impl std.Show for Version {
+    fn show(version: Self, mut out: str) { out.push(version.content_type()) }
+}
+
+/// The version a content type names, supported or not.
+pub fn Version.from_content_type(content_type: str) -> Version fails { Fault } {
+    match content_type {
+        "application/vnd.restate.invocation.v1" => .V1,
+        "application/vnd.restate.invocation.v2" => .V2,
+        "application/vnd.restate.invocation.v3" => .V3,
+        "application/vnd.restate.invocation.v4" => .V4,
+        "application/vnd.restate.invocation.v5" => .V5,
+        "application/vnd.restate.invocation.v6" => .V6,
+        "application/vnd.restate.invocation.v7" => .V7,
+        "application/vnd.restate.invocation.v8" => .V8,
+        "application/vnd.restate.invocation.v9" => .V9,
+        _ => if content_type.starts_with(CONTENT_TYPE_PREFIX) {
+            fail Fault.UnknownProtocolVersion(content_type.clone())
+        } else {
+            fail Fault.OtherContentType(content_type.clone())
+        },
+    }
+}
+
+/// Whether this library speaks the version.
+pub fn Version.is_supported(version: Version) -> bool {
+    MIN_VERSION <= version && version <= MAX_VERSION
+}

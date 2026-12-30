@@ -1,0 +1,114 @@
+/// The retry policy of a `run`, and what it says of the next attempt.
+namespace restate;
+
+/// What to do when a `RetryPolicy` runs out of attempts or duration.
+@derive(Copy, Eq, Show, std.Default)
+pub enum OnMaxAttempts {
+    /// Convert the retryable failure into a terminal failure on the run handle.
+    @std.Default(default)
+    FailAsTerminal
+    /// Pause the invocation instead of failing it: the user must resume it by hand. Requires
+    /// service protocol V7 or newer.
+    Pause
+}
+
+/// How a `run` is retried. A policy gives up when it reaches `max_attempts` or `max_duration`,
+/// whichever comes first; with neither, it retries forever.
+@derive(Copy, Eq, Show, std.Default)
+pub enum RetryPolicy {
+    /// Retry forever, at the pace of the runtime's own retry policy.
+    @std.Default(default)
+    Infinite
+    /// Fail on the first failure.
+    None
+    FixedDelay {
+        /// The interval between retries; `.None`: the runtime picks one.
+        interval: Option<Duration> = .None,
+        max_attempts: Option<u32> = .None,
+        max_duration: Option<Duration> = .None,
+        on_max_attempts: OnMaxAttempts = .FailAsTerminal,
+    }
+    /// The next interval is `min(last interval * factor, max_interval)`.
+    Exponential {
+        /// The interval before the first retry.
+        initial_interval: Duration,
+        /// Should be higher than 1.
+        factor: f32,
+        max_interval: Option<Duration> = .None,
+        max_attempts: Option<u32> = .None,
+        max_duration: Option<Duration> = .None,
+        on_max_attempts: OnMaxAttempts = .FailAsTerminal,
+    }
+}
+
+/// How often, and for how long, an entry was tried.
+@derive(Copy, Eq, Show, std.Default)
+pub struct EntryRetryInfo {
+    /// Number of retries that happened so far for this entry.
+    pub retry_count: u32 = 0,
+    /// Time spent in the current retry loop.
+    pub retry_loop_duration: Duration = Duration.zero(),
+}
+
+@derive(Copy, Eq, Show)
+pub enum NextRetry {
+    /// Retry after that long; `.None`: when the runtime decides.
+    Retry(Option<Duration>)
+    FailAsTerminal
+    Pause
+}
+
+pub fn RetryPolicy.should_pause_on_max_attempts(policy: RetryPolicy) -> bool {
+    match policy {
+        .FixedDelay { on_max_attempts, .. } => on_max_attempts == .Pause,
+        .Exponential { on_max_attempts, .. } => on_max_attempts == .Pause,
+        _ => false,
+    }
+}
+
+pub fn RetryPolicy.next_retry(policy: RetryPolicy, info: EntryRetryInfo) -> NextRetry {
+    match policy {
+        .Infinite => .Retry(.None),
+        .None => .FailAsTerminal,
+        .FixedDelay { interval, max_attempts, max_duration, on_max_attempts } => {
+            if is_exhausted(info, max_attempts, max_duration) { return gave_up(on_max_attempts) }
+            .Retry(interval)
+        },
+        .Exponential { initial_interval, factor, max_interval, max_attempts, max_duration, on_max_attempts } => {
+            if is_exhausted(info, max_attempts, max_duration) { return gave_up(on_max_attempts) }
+            let ceiling: Duration = max_interval ?? Duration.max()
+            // initial_interval * factor^(retry_count - 1), or the ceiling when that overflows.
+            let retries_before: u32 = info.retry_count.saturating_sub(1)
+            // Capped like in the other implementations, whose exponents are signed.
+            let exponent: u32 = if retries_before > 2_147_483_647 { 2_147_483_647 } else { retries_before }
+            let next = Duration.from_secs_f32(initial_interval.to_secs_f32() * pow(factor, exponent)) ?? ceiling
+            .Retry(.Some(if next < ceiling { next } else { ceiling }))
+        },
+    }
+}
+
+priv fn is_exhausted(info: EntryRetryInfo, max_attempts: Option<u32>, max_duration: Option<Duration>) -> bool {
+    if max_attempts is .Some(max) && max <= info.retry_count { return true }
+    if max_duration is .Some(max) && max <= info.retry_loop_duration { return true }
+    false
+}
+
+priv fn gave_up(on_max_attempts: OnMaxAttempts) -> NextRetry {
+    match on_max_attempts {
+        .FailAsTerminal => .FailAsTerminal,
+        .Pause => .Pause,
+    }
+}
+
+/// `base` to the power of `exponent`, by squaring.
+priv fn pow(base: f32, exponent: u32) -> f32 {
+    let result: f32 = 1.0
+    let square: f32 = base
+    let left: u32 = exponent
+    while left > 0 {
+        if left % 2 == 1 { result *= square }
+        left /= 2
+        if left > 0 { square *= square }
+    }
+    result
+}

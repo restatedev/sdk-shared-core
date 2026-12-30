@@ -1,0 +1,326 @@
+/// The vocabulary of the VM's API.
+namespace restate;
+
+/// A command of the journal, as users know it.
+@derive(Copy, Eq)
+pub enum CommandType {
+    Input, Output, GetState, GetStateKeys, SetState, ClearState, ClearAllState, GetPromise,
+    PeekPromise, CompletePromise, Sleep, Call, OneWayCall, SendSignal, Run, AttachInvocation,
+    GetInvocationOutput, CompleteAwakeable, CancelInvocation,
+}
+
+impl std.Show for CommandType {
+    fn show(ty: Self, mut out: str) {
+        out.push(match ty {
+            .Input => "handler input",
+            .Output => "handler return",
+            .GetState => "get state",
+            .GetStateKeys => "get state keys",
+            .SetState => "set state",
+            .ClearState => "clear state",
+            .ClearAllState => "clear all state",
+            .GetPromise => "get promise",
+            .PeekPromise => "peek promise",
+            .CompletePromise => "complete promise",
+            .Sleep => "sleep",
+            .Call => "call",
+            .OneWayCall => "one way call/send",
+            .SendSignal => "send signal",
+            .Run => "run",
+            .AttachInvocation => "attach invocation",
+            .GetInvocationOutput => "get invocation output",
+            .CompleteAwakeable => "complete awakeable",
+            .CancelInvocation => "cancel invocation",
+        })
+    }
+}
+
+pub fn CommandType.message_type(ty: CommandType) -> MessageType {
+    match ty {
+        .Input => .InputCommand,
+        .Output => .OutputCommand,
+        .GetState => .GetLazyStateCommand,
+        .GetStateKeys => .GetLazyStateKeysCommand,
+        .SetState => .SetStateCommand,
+        .ClearState => .ClearStateCommand,
+        .ClearAllState => .ClearAllStateCommand,
+        .GetPromise => .GetPromiseCommand,
+        .PeekPromise => .PeekPromiseCommand,
+        .CompletePromise => .CompletePromiseCommand,
+        .Sleep => .SleepCommand,
+        .Call => .CallCommand,
+        .OneWayCall => .OneWayCallCommand,
+        .SendSignal => .SendSignalCommand,
+        .Run => .RunCommand,
+        .AttachInvocation => .AttachInvocationCommand,
+        .GetInvocationOutput => .GetInvocationOutputCommand,
+        .CompleteAwakeable => .CompleteAwakeableCommand,
+        .CancelInvocation => .SendSignalCommand,
+    }
+}
+
+/// The command a message type stands for, or `.None` when it isn't one users know.
+pub fn MessageType.command(ty: MessageType) -> Option<CommandType> {
+    match ty {
+        .InputCommand => .Some(.Input),
+        .OutputCommand => .Some(.Output),
+        .GetLazyStateCommand | .GetEagerStateCommand => .Some(.GetState),
+        .GetLazyStateKeysCommand | .GetEagerStateKeysCommand => .Some(.GetStateKeys),
+        .SetStateCommand => .Some(.SetState),
+        .ClearStateCommand => .Some(.ClearState),
+        .ClearAllStateCommand => .Some(.ClearAllState),
+        .GetPromiseCommand => .Some(.GetPromise),
+        .PeekPromiseCommand => .Some(.PeekPromise),
+        .CompletePromiseCommand => .Some(.CompletePromise),
+        .SleepCommand => .Some(.Sleep),
+        .CallCommand => .Some(.Call),
+        .OneWayCallCommand => .Some(.OneWayCall),
+        .SendSignalCommand => .Some(.SendSignal),
+        .RunCommand => .Some(.Run),
+        .AttachInvocationCommand => .Some(.AttachInvocation),
+        .GetInvocationOutputCommand => .Some(.GetInvocationOutput),
+        .CompleteAwakeableCommand => .Some(.CompleteAwakeable),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Header {
+    pub key: str,
+    pub value: str,
+}
+
+/// What to answer the runtime's request with, before the VM's output.
+@derive(Eq)
+pub struct ResponseHead {
+    pub status_code: u16,
+    pub headers: Vec<Header>,
+    pub version: Version,
+}
+
+/// The input of the invocation.
+@derive(Eq, Show)
+pub struct Input {
+    pub invocation_id: str,
+    pub random_seed: u64,
+    pub key: str,
+    pub headers: Vec<Header>,
+    pub input: Vec<u8>,
+    /// Since V7, as the next two.
+    pub r#scope: Option<str>,
+    pub limit_key: Option<str>,
+    pub idempotency_key: Option<str>,
+}
+
+/// Which command an error reported to `CoreVm.notify_error` is about.
+@derive(Eq)
+pub enum CommandRelationship {
+    /// The last one issued.
+    Last
+    /// The one about to be issued.
+    Next { ty: CommandType, name: Option<str> = .None }
+    Specific { index: u32, ty: CommandType, name: Option<str> = .None }
+}
+
+/// The deployment a call or send runs on. It applies when the callee starts, and to the callee
+/// alone, not to what the callee itself calls.
+@derive(Copy, Eq, Show, std.Default)
+pub enum DeploymentAffinity {
+    /// The latest deployment of the called service.
+    @std.Default(default)
+    None
+    /// The caller's deployment if it serves the called handler with a compatible protocol version,
+    /// otherwise the latest one.
+    Preferred
+    /// The caller's deployment only: if it can't serve the handler, the callee fails for good.
+    Required
+}
+
+/// The handler a call or send invokes.
+@derive(Eq)
+pub struct Target {
+    pub service_name: str,
+    pub handler_name: str,
+    pub key: Option<str> = .None,
+    /// Not empty when present, as the next two.
+    pub idempotency_key: Option<str> = .None,
+    /// Since V7.
+    pub r#scope: Option<str> = .None,
+    /// Valid only with a scope. Since V7.
+    pub limit_key: Option<str> = .None,
+    pub headers: Vec<Header> = [],
+    /// Anything but `.None` requires V9.
+    pub affinity: DeploymentAffinity = .None,
+}
+
+/// Where a result will be found, see `CoreVm.do_await` and `CoreVm.take_notification`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct NotificationHandle { pub raw: u32 }
+
+impl std.Show for NotificationHandle {
+    fn show(handle: Self, mut out: str) { out.push_u64(handle.raw.to_u64()) }
+}
+
+/// The handle of the cancel signal, there from the start.
+pub const CANCEL_HANDLE: NotificationHandle = NotificationHandle { raw: 1 }
+
+/// The id of a command that isn't recorded in the journal, such as `CoreVm.ephemeral_state_get`,
+/// and of its result. Ids belong to the current attempt and have nothing to do with handles.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EphemeralId { pub raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct CallHandle {
+    pub invocation_id: NotificationHandle,
+    pub result: NotificationHandle,
+}
+
+@derive(Eq, Show)
+pub struct AwakeableHandle {
+    pub id: str,
+    pub handle: NotificationHandle,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RunHandle {
+    /// Whether the journal holds the run's result already: its closure must not run again.
+    pub replayed: bool,
+    pub handle: NotificationHandle,
+}
+
+/// A failure that isn't retried.
+@derive(Eq, Show)
+pub struct TerminalFailure {
+    pub code: u16,
+    pub message: str,
+    /// Since V6.
+    pub metadata: Vec<Metadata> = [],
+}
+
+/// The result of an operation.
+@derive(Eq, Show)
+pub enum Value {
+    /// A success without a value.
+    Void
+    Success(Vec<u8>)
+    Failure(TerminalFailure)
+    /// Of `CoreVm.sys_state_get_keys` only.
+    StateKeys(Vec<str>)
+    /// Of a call's `invocation_id` handle only.
+    InvocationId(str)
+}
+
+pub fn Value.is_failure(value: Value) -> bool { value is .Failure(_) }
+
+@derive(Eq, Show)
+pub enum NonEmptyValue {
+    Success(Vec<u8>)
+    Failure(TerminalFailure)
+}
+
+/// How the closure of a `run` ended.
+@derive(Eq)
+pub enum RunExitResult {
+    Success(Vec<u8>)
+    TerminalFailure(TerminalFailure)
+    RetryableFailure { attempt_duration: Duration, error: Error }
+}
+
+/// An invocation whose result to wait for or read.
+@derive(Eq, Show)
+pub enum AttachTarget {
+    InvocationId(str)
+    /// The scope is not empty when present, and requires V7.
+    Workflow { name: str, key: str, r#scope: Option<str> = .None }
+    IdempotentRequest {
+        service_name: str,
+        service_key: Option<str> = .None,
+        handler_name: str,
+        idempotency_key: str,
+        r#scope: Option<str> = .None,
+    }
+}
+
+/// Options of the operations that carry a payload.
+@derive(Copy, Eq, std.Default)
+pub struct PayloadOptions {
+    /// Whether the payload's serialization may differ between executions: replay then doesn't
+    /// compare its bytes.
+    pub unstable_serialization: bool = false,
+}
+
+/// When to tell the runtime what the invocation awaits, which lets it suspend the invocation.
+@derive(Copy, Eq, std.Default)
+pub enum AwaitingOnPolicy {
+    SendAlways
+    /// Not while a run executes, nor when a run's ack would complete the await.
+    @std.Default(default)
+    DontSendWhenExecutingRun
+    DontSend
+}
+
+/// Whether a cancellation of the invocation interrupts its awaits, and which of the invocations
+/// it started it cancels too.
+@derive(Copy, Eq)
+pub enum ImplicitCancellation {
+    Disabled
+    Enabled { calls: bool, one_way_calls: bool }
+}
+
+/// What to do with the invocation when the code no longer matches its journal. Anything but
+/// `.FollowRetryPolicy` requires V7; before, it is the same as that.
+@derive(Copy, Eq, std.Default)
+pub enum JournalMismatchBehavior {
+    Pause
+    FailTerminally
+    @std.Default(default)
+    FollowRetryPolicy
+}
+
+/// How repeated deliveries of one signal are handed out.
+@derive(Copy, Eq, std.Default)
+pub enum SignalDelivery {
+    /// All of them, in the order of the journal, one per take.
+    @std.Default(default)
+    Queued
+    /// The last one only: a delivery replaces the one before when that wasn't taken yet.
+    Overwrite
+}
+
+@derive(Copy)
+pub struct VmOptions {
+    pub implicit_cancellation: ImplicitCancellation = .Enabled { calls: true, one_way_calls: false },
+    /// Whether replay compares payloads (state values, call parameters, ..) besides everything else.
+    pub check_payloads: bool = true,
+    pub awaiting_on_policy: AwaitingOnPolicy = .DontSendWhenExecutingRun,
+    pub on_journal_mismatch: JournalMismatchBehavior = .FollowRetryPolicy,
+    pub signal_delivery: SignalDelivery = .Queued,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AwaitResponse {
+    /// Some part of the awaited future completed: take the notifications there are, and await what
+    /// remains.
+    AnyCompleted
+    /// Nothing to do until more input arrives (`waiting_input`) or a run that executes gets its
+    /// result proposed (`waiting_run_proposal`).
+    WaitingExternalProgress { waiting_input: bool, waiting_run_proposal: bool }
+    /// Execute the closure of this run, and propose its result.
+    ExecuteRun(NotificationHandle)
+    /// The invocation was cancelled. Only with `ImplicitCancellation.Enabled`.
+    CancelSignalReceived
+    /// The result of an ephemeral command is there: take it, then await again. It comes before
+    /// any other response.
+    EphemeralNotificationReady(EphemeralId)
+}
+
+/// Where the VM is in the life of an invocation.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// The journal to replay hasn't fully arrived.
+    WaitingPreFlight
+    Replaying
+    Processing
+    /// The invocation ended, suspended or failed: nothing more is written.
+    Closed
+}

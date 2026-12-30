@@ -1,0 +1,88 @@
+/// The work of this attempt that isn't in the journal yet: runs to execute, and the commands that
+/// never get there.
+namespace restate;
+
+priv struct PendingRun {
+    priv handle: NotificationHandle,
+    priv command: CommandMetadata,
+    priv is_executing: bool = false,
+}
+
+/// The runs whose result is neither recorded nor proposed, in the order they were issued.
+pub struct Runs { priv pending: Vec<PendingRun> = [] }
+
+pub fn Runs.add(mut runs: Runs, handle: NotificationHandle, move command: CommandMetadata) {
+    runs.pending.push(PendingRun { handle, command })
+}
+
+/// Picks the first of the awaited runs that isn't executing yet, for the SDK to execute.
+pub fn Runs.start_next(mut runs: Runs, awaited: Vec<NotificationHandle>) -> Option<NotificationHandle> {
+    for i in 0..runs.pending.len() {
+        let handle: NotificationHandle = runs.pending[i].handle
+        if !runs.pending[i].is_executing && awaited.contains(handle) {
+            runs.pending[i].is_executing = true
+            return .Some(handle)
+        }
+    }
+    .None
+}
+
+pub fn Runs.command_of(runs: Runs, handle: NotificationHandle) -> Option<CommandMetadata> {
+    for run in runs.pending { if run.handle == handle { return .Some(run.command.clone()) } }
+    .None
+}
+
+pub fn Runs.any_executing(runs: Runs) -> bool { runs.pending.any { run => run.is_executing } }
+
+pub fn Runs.any_executing_of(runs: Runs, awaited: Vec<NotificationHandle>) -> bool {
+    runs.pending.any { run => run.is_executing && awaited.contains(run.handle) }
+}
+
+/// Ends a run: it takes one result, so a second one finds no run.
+pub fn Runs.finish(mut runs: Runs, handle: NotificationHandle) -> CommandMetadata fails { Fault } {
+    let .Some(at) = runs.pending.find_index({ run => run.handle == handle }) else { fail .UnknownRun(handle.raw) }
+    let .Some(run) = runs.pending.try_remove(at) else { fail .UnknownRun(handle.raw) }
+    run.command.clone()
+}
+
+priv struct EphemeralCommand {
+    priv id: EphemeralId,
+    /// `.None` while the runtime hasn't answered.
+    priv result: Option<Value>,
+}
+
+/// Commands that are neither recorded nor replayed, and their results.
+pub struct EphemeralCommands {
+    priv last_id: u32 = 0,
+    priv commands: Vec<EphemeralCommand> = [],
+}
+
+/// Adds a command, `result` being there already or to come from the runtime.
+pub fn EphemeralCommands.add(mut ephemeral: EphemeralCommands, move result: Option<Value>) -> EphemeralId {
+    ephemeral.last_id += 1
+    let id = EphemeralId { raw: ephemeral.last_id }
+    ephemeral.commands.push(EphemeralCommand { id, result })
+    id
+}
+
+/// Records the runtime's answer. One nobody waits for is ignored.
+pub fn EphemeralCommands.complete(mut ephemeral: EphemeralCommands, id: EphemeralId, move result: Value) {
+    if ephemeral.commands.find_index({ command => command.id == id }) is .Some(at) {
+        ephemeral.commands[at].result = .Some(result)
+    }
+}
+
+pub fn EphemeralCommands.any_ready(ephemeral: EphemeralCommands) -> Option<EphemeralId> {
+    for command in ephemeral.commands { if command.result.is_some() { return .Some(command.id) } }
+    .None
+}
+
+pub fn EphemeralCommands.take(mut ephemeral: EphemeralCommands, id: EphemeralId) -> Option<Value> {
+    let .Some(at) = ephemeral.commands.find_index({ command => command.id == id && command.result.is_some() }) else { return .None }
+    let .Some(command) = ephemeral.commands.try_remove(at) else { return .None }
+    command.result.clone()
+}
+
+pub fn EphemeralCommands.any_in_flight(ephemeral: EphemeralCommands) -> bool {
+    ephemeral.commands.any { command => command.result.is_none() }
+}

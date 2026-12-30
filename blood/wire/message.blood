@@ -1,0 +1,226 @@
+/// Messages and their frames: what is written before and around the protobuf payload, and how
+/// frames are cut out of the input, whatever the chunks it arrives in.
+namespace restate;
+
+/// A protobuf message of the protocol.
+pub trait Message {
+    fn message_type() -> MessageType;
+    fn encoded_len(m: Self) -> u64;
+    fn write(m: Self, mut w: proto.Writer);
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error };
+}
+
+/// The type of `message`.
+pub fn type_of<M: Message>(_message: M) -> MessageType { M.message_type() }
+
+/// A message that is a command of the journal: replay compares the one the handler issues now with
+/// the one recorded.
+pub trait Command {
+    fn name(m: Self) -> str;
+    /// Whether both are the same command. `ignore_payload` leaves out the bytes user code serialized.
+    fn matches(recorded: Self, issued: Self, ignore_payload: bool) -> bool;
+    /// Appends one line per field that differs.
+    fn describe_difference(recorded: Self, issued: Self, mut out: str);
+}
+
+/// Decodes as the other implementations do: any size, unknown fields dropped.
+priv const ANY_MESSAGE: proto.Options = proto.Options {
+    max_message_bytes: 18_446_744_073_709_551_615,
+    max_fields: 18_446_744_073_709_551_615,
+    max_unknown_bytes: 18_446_744_073_709_551_615,
+    discard_unknown: true,
+}
+
+/// The bytes of a message, header first.
+pub fn frame<M: Message>(message: M) -> Vec<u8> { frame_with_flags(message, 0) }
+
+/// A frame that asks the runtime for an ack.
+pub fn frame_requesting_ack<M: Message>(message: M) -> Vec<u8> {
+    frame_with_flags(message, REQUESTED_ACK_FLAG)
+}
+
+priv fn frame_with_flags<M: Message>(message: M, flags: u16) -> Vec<u8> {
+    let length: u64 = Message.encoded_len(message)
+    let ty: MessageType = M.message_type()
+    let w = framed_writer(ty.id(), flags, length)
+    Message.write(message, mut w)
+    w.finish()
+}
+
+/// A writer that starts with a header, for the payload of `length` bytes to follow.
+priv fn framed_writer(type_id: u16, flags: u16, length: u64) -> proto.Writer {
+    let out = std.bytes.Bytes.with_capacity(8 + length)
+    out.push_u64_be(pack_header(type_id, flags, length.to_u32()))
+    proto.Writer.from_bytes(move out)
+}
+
+/// The frame that suspends the invocation. Before V7 the runtime knows no combinators: it gets
+/// everything awaited in three flat lists.
+pub fn suspension_frame(awaiting_on: restate.pb.Future, version: Version) -> Vec<u8> {
+    if version >= .V7 {
+        return frame(restate.pb.SuspensionMessage { awaiting_on: .Some(awaiting_on.clone()) })
+    }
+    let completions: Vec<u32> = []
+    let signals: Vec<u32> = []
+    let named_signals: Vec<str> = []
+    flatten(awaiting_on, mut completions, mut signals, mut named_signals)
+    let payload = proto.Writer.new()
+    payload.packed_uint32(1, completions.view_of())
+    payload.packed_uint32(2, signals.view_of())
+    for name in named_signals { payload.present_string(3, name) }
+    let w = framed_writer(MessageType.Suspension.id(), 0, payload.len())
+    w.raw(payload.view_of())
+    w.finish()
+}
+
+priv fn flatten(future: restate.pb.Future, mut completions: Vec<u32>, mut signals: Vec<u32>, mut named_signals: Vec<str>) {
+    completions.append_copy(future.waiting_completions)
+    signals.append_copy(future.waiting_signals)
+    for name in future.waiting_named_signals { named_signals.push(name.clone()) }
+    for nested in future.nested_futures { flatten(nested, mut completions, mut signals, mut named_signals) }
+}
+
+/// A frame of the input: the header, and the payload still encoded.
+@derive(Eq)
+pub struct RawMessage<T> {
+    pub header: MessageHeader<T>,
+    pub payload: Vec<u8>,
+}
+
+/// Decodes the message the caller expects at `command_index` of the journal.
+pub fn RawMessage.decode_to<M: Message>(raw: RawMessage<MessageType>, command_index: i64) -> M fails { Fault } {
+    let expected: MessageType = M.message_type()
+    if raw.header.ty != expected {
+        fail .CommandTypeMismatch { index: command_index, recorded: raw.header.ty, issued: expected }
+    }
+    M.decode(raw.payload.view_of(), ANY_MESSAGE) catch {
+        cause => fail .UndecodableMessage { ty: expected.label(), cause },
+    }
+}
+
+/// What a notification is about: the completion of a command, or a signal.
+@derive(Eq, Hash)
+pub enum NotificationId {
+    Completion(u32)
+    Signal(u32)
+    NamedSignal(str)
+}
+
+/// The id of the cancel signal.
+pub const CANCEL_SIGNAL: u32 = 1
+
+pub fn NotificationId.is_signal(id: NotificationId) -> bool { !(id is .Completion(_)) }
+
+@derive(Eq)
+pub struct Notification {
+    pub id: NotificationId,
+    pub result: Value,
+}
+
+/// Decodes any notification: all of them share the numbers of the fields that matter.
+pub fn RawMessage.decode_notification(raw: RawMessage<MessageType>) -> Notification fails { Fault } {
+    let ty: str = raw.header.ty.label()
+    let template = restate.pb.NotificationTemplate.decode(raw.payload.view_of(), ANY_MESSAGE) catch {
+        cause => fail .UndecodableMessage { ty, cause },
+    }
+    let id: NotificationId = match template.id {
+        .Some(.CompletionId(id)) => .Completion(id),
+        .Some(.SignalId(id)) => .Signal(id),
+        .Some(.SignalName(name)) => .NamedSignal(name.clone()),
+        .None => fail .MissingField { ty, field: "id" },
+    }
+    let result: Value = match move template.result {
+        .Some(result) => value_from_pb(move result),
+        .None => fail .MissingField { ty, field: "result" },
+    }
+    Notification { id, result }
+}
+
+priv fn value_from_pb(move result: restate.pb.NotificationTemplate_Result) -> Value {
+    match move result {
+        .Void(_) => .Void,
+        .Value(value) => .Success(value.content),
+        .Failure(failure) => .Failure(failure_from_pb(failure)),
+        .InvocationId(id) => .InvocationId(id),
+        .StateKeys(keys) => .StateKeys(state_keys_from_pb(keys)),
+    }
+}
+
+/// Keys that aren't valid UTF-8 get replacement characters.
+priv fn state_keys_from_pb(keys: restate.pb.StateKeys) -> Vec<str> {
+    keys.keys.map { key => std.text.from_utf8_lossy(key.view_of()) }
+}
+
+/// Codes fit 16 bits; the higher bits of one that doesn't are dropped.
+priv fn failure_from_pb(failure: restate.pb.Failure) -> TerminalFailure {
+    TerminalFailure {
+        code: failure.code.to_u16(),
+        message: failure.message.clone(),
+        metadata: failure.metadata.map { m => Metadata { key: m.key.clone(), value: m.value.clone() } },
+    }
+}
+
+priv fn failure_to_pb(failure: TerminalFailure) -> restate.pb.Failure {
+    restate.pb.Failure {
+        code: failure.code.to_u32(),
+        message: failure.message.clone(),
+        metadata: failure.metadata.map { m => restate.pb.FailureMetadata { key: m.key.clone(), value: m.value.clone() } },
+    }
+}
+
+/// The message that tells the runtime how the invocation failed.
+pub fn Error.to_message(error: Error) -> restate.pb.ErrorMessage {
+    let message = restate.pb.ErrorMessage {
+        code: error.code.to_u32(),
+        message: error.message.clone(),
+        stacktrace: error.stacktrace.clone(),
+        behavior: match error.behavior { .Retry => .Retry, .Pause => .Pause, .Fail => .Fail },
+    }
+    if error.related_command is .Some(command) {
+        message.related_command_index = .Some(command.index)
+        message.related_command_type = .Some(command.ty.id().to_u32())
+        if command.name is .Some(name) && !name.is_empty() { message.related_command_name = .Some(name.clone()) }
+    }
+    if error.next_retry_delay is .Some(delay) {
+        message.next_retry_delay = .Some(delay.to_millis() ?? 18_446_744_073_709_551_615)
+    }
+    message
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: [u8] = text
+    bytes.to_vec()
+}
+
+/// Cuts frames out of a stream of bytes. The chunks the bytes arrive in make no difference.
+pub struct Decoder<T> {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The header of the frame whose payload hasn't fully arrived.
+    priv pending: Option<MessageHeader<T>> = .None,
+}
+
+pub fn Decoder.push<T>(mut decoder: Decoder<T>, chunk: [u8]) { decoder.buffer.push_bytes(chunk) }
+
+/// Whether part of a frame is there and the rest is not.
+pub fn Decoder.has_partial_frame<T>(decoder: Decoder<T>) -> bool {
+    decoder.buffer.len() > 0 || decoder.pending.is_some()
+}
+
+/// The next frame, or `.None` until more bytes arrive. An unknown message type fails as soon as
+/// its header is there.
+pub fn Decoder.next<T: MessageRegistry + std.Copy>(mut decoder: Decoder<T>) -> Option<RawMessage<T>> fails { Fault } {
+    if decoder.pending is .None {
+        if decoder.buffer.len() < 8 { return .None }
+        let wire: u64 = std.bytes.load_u64_be(decoder.buffer.view_of(), 0)
+        decoder.buffer.consume(8)
+        let unpacked: MessageHeader<T> = MessageHeader.unpack<T>(wire)?
+        decoder.pending = .Some(unpacked)
+    }
+    let .Some(header) = decoder.pending else { return .None }
+    let length: u64 = header.length.to_u64()
+    if decoder.buffer.len() < length { return .None }
+    let payload: Vec<u8> = decoder.buffer.view_range(0, length).to_vec()
+    decoder.buffer.consume(length)
+    decoder.pending = .None
+    .Some(RawMessage { header, payload })
+}

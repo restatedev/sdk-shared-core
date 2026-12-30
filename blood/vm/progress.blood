@@ -1,0 +1,89 @@
+/// Awaiting, taking results, and ending the invocation.
+namespace restate;
+
+/// What the SDK should do about an awaited future; `.None` when the invocation suspended.
+priv fn progress(cx: Context, move phase: Phase, move future: UnresolvedFuture) -> (Phase, Option<AwaitResponse>) needs { Wire } fails { Error } {
+    match move phase {
+        .Replaying(replay) => {
+            replay_await(mut replay, cx, future)?
+            (.Replaying(replay), .Some(.AnyCompleted))
+        },
+        .Processing(live) => progress_live(cx, move live, future)?,
+        other => fail Error.from_fault(other.unexpected("await")),
+    }
+}
+
+priv fn progress_live(cx: Context, move live: Live, move future: UnresolvedFuture) -> (Phase, Option<AwaitResponse>) needs { Wire } fails { Error } {
+    let .Some(pending) = live.results.advance(future) else { return (.Processing(live), .Some(.AnyCompleted)) }
+    let awaited: Vec<NotificationHandle> = pending.future.handles()
+
+    if live.runs.start_next(awaited) is .Some(run) { return (.Processing(live), .Some(.ExecuteRun(run))) }
+    let waiting_run_proposal: bool = live.runs.any_executing_of(awaited)
+
+    if cx.input_closed {
+        // Its result will never come. Suspending wouldn't help: the command isn't recorded, and
+        // the code that waits for it would hang.
+        if live.ephemeral.any_in_flight() { fail Error.from_fault(.InputClosedWhileWaitingEphemeral) }
+        // Not the time to suspend yet.
+        if waiting_run_proposal {
+            return (.Processing(live), .Some(.WaitingExternalProgress { waiting_input: false, waiting_run_proposal: true }))
+        }
+        Wire.send(suspension_frame(live.results.to_message(pending.future), cx.version).view_of())
+        Wire.finish()
+        return (.Closed, .None)
+    }
+
+    // While runs execute, or their acks are on the way, the runtime shouldn't suspend us: the work
+    // would be lost, or done for nothing.
+    let useful_work: bool = live.runs.any_executing() || pending.completed_by_acks
+    let tell: bool = match cx.options.awaiting_on_policy {
+        .SendAlways => true,
+        .DontSendWhenExecutingRun => !useful_work,
+        .DontSend => false,
+    }
+    // An empty future waits for ephemeral commands only, which get their answer anyway.
+    if tell && cx.version >= .V7 && !awaited.is_empty() {
+        Wire.send(frame(restate.pb.AwaitingOnMessage {
+            awaiting_on: .Some(live.results.to_message(pending.future)),
+            executing_side_effects: useful_work,
+        }).view_of())
+    }
+    (.Processing(live), .Some(.WaitingExternalProgress { waiting_input: true, waiting_run_proposal }))
+}
+
+priv fn take(move phase: Phase, handle: NotificationHandle) -> (Phase, Option<Value>) fails { Error } {
+    match move phase {
+        .Replaying(replay) => {
+            let value: Option<Value> = replay.results.take(handle)
+            (.Replaying(replay), value)
+        },
+        .Processing(live) => {
+            let value: Option<Value> = live.results.take(handle)
+            (.Processing(live), value)
+        },
+        other => fail Error.from_fault(other.unexpected("TakeNotification")),
+    }
+}
+
+priv fn take_ephemeral(move phase: Phase, id: EphemeralId) -> (Phase, Option<Value>) fails { Error } {
+    match move phase {
+        .Processing(live) => {
+            let value: Option<Value> = live.ephemeral.take(id)
+            (.Processing(live), value)
+        },
+        other => fail Error.from_fault(other.unexpected("TakeEphemeralNotification")),
+    }
+}
+
+/// Ends the invocation. Nothing happens when it is over already.
+priv fn end(move phase: Phase) -> (Phase, ()) needs { Wire } fails { Error } {
+    match move phase {
+        .Processing(_) => {
+            Wire.send(frame(restate.pb.EndMessage {}).view_of())
+            Wire.finish()
+            (.Closed, ())
+        },
+        .Closed => (.Closed, ()),
+        other => fail Error.from_fault(other.unexpected("end invocation")),
+    }
+}

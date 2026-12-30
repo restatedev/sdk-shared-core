@@ -1,0 +1,71 @@
+/// A span of time, as the protocol's durations need it: unsigned, to the nanosecond, up to
+/// `Duration.max()`.
+namespace restate;
+
+priv const NANOS_PER_SEC: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Ord, Show, std.Default)
+pub struct Duration {
+    pub secs: u64 = 0,
+    /// Below one billion.
+    pub nanos: u32 = 0,
+}
+
+pub fn Duration.zero() -> Duration { Duration {} }
+
+/// The longest one: what an overflowing computation saturates to.
+pub fn Duration.max() -> Duration { Duration { secs: 18_446_744_073_709_551_615, nanos: 999_999_999 } }
+
+pub fn Duration.from_secs(secs: u64) -> Duration { Duration { secs } }
+
+pub fn Duration.from_millis(millis: u64) -> Duration {
+    Duration { secs: millis / 1000, nanos: (millis % 1000).to_u32() * 1_000_000 }
+}
+
+/// Whole milliseconds, or `.None` when they are more than a `u64` holds.
+pub fn Duration.to_millis(d: Duration) -> Option<u64> {
+    let millis = try {
+        let whole = d.secs.checked_mul(1000)?
+        whole.checked_add((d.nanos / 1_000_000).to_u64())?
+    }
+    millis.ok()
+}
+
+pub fn Duration.saturating_add(a: Duration, b: Duration) -> Duration {
+    let nanos: u64 = a.nanos.to_u64() + b.nanos.to_u64()
+    let secs = try {
+        let sum = a.secs.checked_add(b.secs)?
+        sum.checked_add(nanos / NANOS_PER_SEC)?
+    }
+    match secs {
+        .Ok(secs) => Duration { secs, nanos: (nanos % NANOS_PER_SEC).to_u32() },
+        .Err(_) => Duration.max(),
+    }
+}
+
+/// Seconds, rounded to the closest `f32`.
+pub fn Duration.to_secs_f32(d: Duration) -> f32 {
+    let nanos_per_sec: f32 = 1_000_000_000.0
+    d.secs.to_f32() + d.nanos.to_f32() / nanos_per_sec
+}
+
+/// Seconds, rounded to the nanosecond with ties to even; `.None` for a negative or non-finite
+/// value, and for one too large.
+pub fn Duration.from_secs_f32(secs: f32) -> Option<Duration> {
+    let limit: f64 = 18_446_744_073_709_551_616.0
+    let billion: f64 = 1_000_000_000.0
+    // Exact: an `f32` has 24 significant bits, and the product with a billion needs 45.
+    let wide: f64 = secs.to_f64()
+    if !(wide >= 0.0) || wide >= limit { return .None }
+    let whole: u64 = wide.to_u64()
+    let scaled: f64 = (wide - whole.to_f64()) * billion
+    let nanos: u64 = scaled.to_u64()
+    let rest: f64 = scaled - nanos.to_f64()
+    if rest > 0.5 || (rest == 0.5 && nanos % 2 == 1) { nanos += 1 }
+    if nanos < NANOS_PER_SEC { return .Some(Duration { secs: whole, nanos: nanos.to_u32() }) }
+    let next = try { whole.checked_add(1)? }
+    match next {
+        .Ok(secs) => .Some(Duration { secs }),
+        .Err(_) => .None,
+    }
+}

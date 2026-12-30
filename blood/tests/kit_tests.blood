@@ -1,0 +1,75 @@
+/// What the tests share: a runtime to talk to the VM, and shorthands.
+namespace restate;
+
+/// The bytes the runtime would send for `message`.
+priv fn from_runtime<M: Message>(mut vm: CoreVm, message: M) needs { Wire } { let _ = vm.notify_input(frame(message).view_of()) }
+
+priv fn new_vm(version: Version, options: VmOptions = VmOptions {}) -> CoreVm fails { Error } {
+    CoreVm.new(.Some(version.content_type()), options)?
+}
+
+priv fn start_message(known_entries: u32) -> restate.pb.StartMessage {
+    restate.pb.StartMessage { id: bytes_of("123"), debug_id: "123", known_entries, partial_state: true, random_seed: 1 }
+}
+
+priv fn input_command(payload: str) -> restate.pb.InputCommandMessage {
+    restate.pb.InputCommandMessage { value: .Some(restate.pb.Value { content: bytes_of(payload) }) }
+}
+
+/// A VM of the newest version whose journal is the input alone, already read: it is processing.
+priv fn processing_vm(version: Version = .V7, options: VmOptions = VmOptions {}) -> CoreVm needs { Wire } fails { Error } {
+    let vm = new_vm(version, options)?
+    from_runtime(mut vm, start_message(1))
+    from_runtime(mut vm, input_command("my-data"))
+    let _ = vm.sys_input()?
+    vm
+}
+
+/// What the VM wrote since the last look, frame by frame.
+priv struct Written {
+    priv frames: std.VecDeque<RawMessage<MessageType>>,
+}
+
+priv fn written() -> Written needs { Wire.Reader } fails { Fault } {
+    let bytes: Vec<u8> = Wire.Reader.take()
+    let decoder: Decoder<MessageType> = Decoder { buffer: std.bytes.Bytes.new() }
+    decoder.push(bytes.view_of())
+    let frames: std.VecDeque<RawMessage<MessageType>> = std.VecDeque.new()
+    while decoder.next()? is .Some(raw) { frames.push_back(raw.clone()) }
+    assert !decoder.has_partial_frame()
+    Written { frames }
+}
+
+/// The next frame, which must be an `M`.
+priv fn Written.next<M: Message>(mut w: Written) -> M fails { Fault } {
+    let .Some(raw) = w.frames.pop_front() else { fail .JournalExhausted { expected: M.message_type() } }
+    raw.decode_to<M>(0)?
+}
+
+priv fn Written.next_type(w: Written) -> Option<MessageType> {
+    match w.frames.front() { .Some(raw) => .Some(raw.header.ty), .None => .None }
+}
+
+priv fn Written.is_empty(w: Written) -> bool { w.frames.is_empty() }
+
+test "an echo handler" {
+    provide { Wire.Buffer } {
+        let vm = new_vm(.V7)?
+        from_runtime(mut vm, start_message(1))
+        assert !vm.is_ready_to_execute()?
+        from_runtime(mut vm, input_command("my-data"))
+        assert vm.is_ready_to_execute()?
+        let input = vm.sys_input()?
+        assert input.input == bytes_of("my-data")
+        assert vm.state() == .Processing
+        vm.sys_write_output(.Success(input.input.clone()))?
+        vm.sys_end()?
+        let out = written()?
+        let output: restate.pb.OutputCommandMessage = out.next()?
+        assert output.result == .Some(.Value(restate.pb.Value { content: bytes_of("my-data") }))
+        let _: restate.pb.EndMessage = out.next()?
+        assert out.is_empty()
+        assert vm.state() == .Closed
+        assert Wire.Reader.is_finished()
+    }
+}

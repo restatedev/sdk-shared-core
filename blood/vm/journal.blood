@@ -1,0 +1,154 @@
+/// The position in the journal, and what the VM remembers of the invocation.
+namespace restate;
+
+/// Counts the commands issued, and hands out the ids that tie results to them. Both must come out
+/// the same in every attempt: they depend on nothing but the calls the handler made.
+pub struct Journal {
+    /// Of the last command; `-1` before the first.
+    priv command_index: i64 = -1,
+    priv last_type: MessageType = .Start,
+    priv last_name: str = "",
+    priv next_completion: u32 = 1,
+    /// Signals 1 to 16 are reserved for the protocol.
+    priv next_signal: u32 = 17,
+}
+
+/// Moves on to the next command.
+pub fn Journal.advance(mut journal: Journal, ty: MessageType, move name: str)
+    requires ty.is_command()
+{
+    journal.command_index += 1
+    journal.last_type = ty
+    journal.last_name = name
+}
+
+/// Corrects the type of the last command, once the journal told which of its forms was recorded.
+pub fn Journal.set_type(mut journal: Journal, ty: MessageType) { journal.last_type = ty }
+
+pub fn Journal.command_index(journal: Journal) -> i64 { journal.command_index }
+
+pub fn Journal.new_completion_id(mut journal: Journal) -> u32 ensures { id => id >= 1 } {
+    let id: u32 = journal.next_completion
+    journal.next_completion += 1
+    id
+}
+
+pub fn Journal.new_signal_id(mut journal: Journal) -> u32 ensures { id => id >= 17 } {
+    let id: u32 = journal.next_signal
+    journal.next_signal += 1
+    id
+}
+
+/// The last command, as an error names it.
+pub fn Journal.last_command(journal: Journal) -> CommandMetadata {
+    CommandMetadata {
+        index: journal.last_index(),
+        ty: journal.last_type,
+        name: if journal.last_name.is_empty() { .None } else { .Some(journal.last_name.clone()) },
+    }
+}
+
+pub fn Journal.resolve(journal: Journal, relationship: CommandRelationship) -> CommandMetadata {
+    match relationship {
+        .Last => journal.last_command(),
+        .Next { ty, name } => CommandMetadata { index: journal.last_index() + 1, ty: ty.message_type(), name: name.clone() },
+        .Specific { index, ty, name } => CommandMetadata { index, ty: ty.message_type(), name: name.clone() },
+    }
+}
+
+priv fn Journal.last_index(journal: Journal) -> u32 {
+    if journal.command_index < 0 { 0 } else { journal.command_index.to_u32() }
+}
+
+/// What the runtime said of the invocation when it started this attempt.
+pub struct StartInfo {
+    pub id: Vec<u8>,
+    pub debug_id: str,
+    pub key: str,
+    pub known_entries: u32,
+    pub retry_count_since_last_stored_entry: u32,
+    pub millis_since_last_stored_entry: u64,
+    /// Since V6.
+    pub random_seed: Option<u64>,
+    /// Since V7, as the next two.
+    pub r#scope: Option<str>,
+    pub limit_key: Option<str>,
+    pub idempotency_key: Option<str>,
+}
+
+/// How often the first command after the journal was tried already. The count and the time since
+/// the last stored entry are about that command, and about no other.
+pub fn StartInfo.retry_info(info: StartInfo) -> EntryRetryInfo {
+    EntryRetryInfo {
+        retry_count: info.retry_count_since_last_stored_entry,
+        // Before the first retry, the time passed says how long the invocation waited to start.
+        retry_loop_duration: if info.retry_count_since_last_stored_entry == 0 {
+            Duration.zero()
+        } else {
+            Duration.from_millis(info.millis_since_last_stored_entry)
+        },
+    }
+}
+
+/// The seed of the invocation's random numbers: the runtime's, or one derived from the id where
+/// the protocol has none.
+pub fn StartInfo.seed(info: StartInfo) -> u64 {
+    if info.random_seed is .Some(seed) { return seed }
+    // As the Rust standard library hashes a byte slice: its length, then its bytes.
+    let hashed = std.bytes.Bytes.with_capacity(8 + info.id.len())
+    hashed.push_u64_le(info.id.len())
+    hashed.push_bytes(info.id.view_of())
+    std.crypto.siphash13(0, 0, hashed.view_of())
+}
+
+/// The id under which others complete the awakeable.
+pub fn StartInfo.awakeable_id(info: StartInfo, signal_id: u32) -> str {
+    let raw = std.bytes.Bytes.with_capacity(info.id.len() + 4)
+    raw.push_bytes(info.id.view_of())
+    raw.push_u32_be(signal_id)
+    "sign_1${std.enc.base64_str(raw.view_of(), .UrlNoPad)}"
+}
+
+/// The state of the object or workflow, as far as this attempt knows it.
+pub struct EagerState {
+    /// Whether the runtime may hold keys that aren't in `values`.
+    priv is_partial: bool = true,
+    /// `.None`: known to be empty.
+    priv values: std.BTreeMap<str, Option<Vec<u8>>>,
+}
+
+pub enum KnownState {
+    /// Only the runtime can tell.
+    Unknown
+    Empty
+    Value(Vec<u8>)
+}
+
+pub fn EagerState.new(is_partial: bool) -> EagerState { EagerState { is_partial, values: std.BTreeMap.new() } }
+
+pub fn EagerState.get(state: EagerState, key: str) -> KnownState {
+    match state.values.get_view(key) {
+        .Some(.Some(value)) => .Value(value.clone()),
+        .Some(.None) => .Empty,
+        .None => if state.is_partial { .Unknown } else { .Empty },
+    }
+}
+
+/// All keys that hold a value, in order; `.None` when only the runtime can tell.
+pub fn EagerState.keys(state: EagerState) -> Option<Vec<str>> {
+    if state.is_partial { return .None }
+    let keys: Vec<str> = []
+    state.values.for_each { key, value => if value.is_some() { keys.push(key.clone()) } }
+    .Some(keys)
+}
+
+pub fn EagerState.set(mut state: EagerState, key: str, value: Vec<u8>) {
+    state.values.insert(key.clone(), .Some(value.clone()))
+}
+
+pub fn EagerState.clear(mut state: EagerState, key: str) { state.values.insert(key.clone(), .None) }
+
+pub fn EagerState.clear_all(mut state: EagerState) {
+    state.values.clear()
+    state.is_partial = false
+}

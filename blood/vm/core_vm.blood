@@ -1,0 +1,586 @@
+/// The VM of one attempt of an invocation: the SDK feeds it what the runtime sends, and calls it
+/// for every operation of the handler.
+///
+/// An operation that can write declares `needs { restate.Wire }`. The ones that take input declare
+/// it only for the error that ends the attempt.
+namespace restate;
+
+/// An invocation this one started, to be cancelled along with it.
+priv struct Child {
+    priv handle: NotificationHandle,
+    /// Once known.
+    priv invocation_id: Option<str> = .None,
+}
+
+pub struct CoreVm {
+    priv decoder: Decoder<MessageType>,
+    priv cx: Context,
+    priv phase: Phase = .Idle,
+    /// In the order of their handles.
+    priv children: Vec<Child> = [],
+}
+
+/// The one way through the VM. Takes the phase out, runs the transition, and puts back the phase
+/// it leads to. A failure ends the attempt: it is told to the runtime, unless the output ended
+/// already, and is what every later call fails with.
+priv fn transition<Out>(mut vm: CoreVm, step: (mut Context, move Phase) -> Result<(Phase, Out), Error>) -> Out needs { Wire } fails { Error } {
+    let phase: Phase = std.mem.replace(mut vm.phase, .Idle)
+    if phase is .Failed(error) {
+        let again: Error = error.clone()
+        vm.phase = move phase
+        fail again
+    }
+    let was_closed: bool = phase is .Closed
+    let result = step(mut vm.cx, move phase)
+    match move result {
+        .Ok(pair) => {
+            let (next, out) = move pair
+            vm.phase = move next
+            out
+        },
+        .Err(error) => {
+            let final_error: Error = with_mismatch_policy(vm.cx, error)
+            vm.phase = .Failed(final_error.clone())
+            if !was_closed {
+                Wire.send(frame(final_error.to_message()).view_of())
+                Wire.finish()
+            }
+            fail final_error
+        },
+    }
+}
+
+priv fn with_mismatch_policy(cx: Context, move error: Error) -> Error {
+    if error.code != JOURNAL_MISMATCH || cx.version < .V7 { return error }
+    let behavior: ErrorBehavior = match cx.options.on_journal_mismatch {
+        .Pause => .Pause,
+        .FailTerminally => .Fail,
+        .FollowRetryPolicy => .Retry,
+    }
+    Error { behavior, ..error }
+}
+
+/// A transition that can only fail.
+priv fn reject(mut vm: CoreVm, move error: Error) -> Error needs { Wire } {
+    let outcome = try transition<()>(mut vm, { mut _cx, move _phase => failed(error) })
+    match outcome {
+        .Err(recorded) => recorded.clone(),
+        .Ok(_) => error,
+    }
+}
+
+priv fn failed(error: Error) -> Result<(Phase, ()), Error> { .Err(error.clone()) }
+
+priv fn supports(version: Version, feature: str, required: Version) fails { Fault } {
+    if version < required { fail .UnsupportedFeature { feature: feature.clone(), current: version, required } }
+}
+
+/// A VM for a request of the runtime, whose `content-type` header tells the protocol version.
+pub fn CoreVm.new(content_type: Option<str>, options: VmOptions = VmOptions {}) -> CoreVm fails { Error } {
+    let version = negotiate(content_type) catch { fault => fail Error.from_fault(fault) }
+    CoreVm { decoder: Decoder { buffer: std.bytes.Bytes.new() }, cx: Context { version, options } }
+}
+
+priv fn negotiate(content_type: Option<str>) -> Version fails { Fault } {
+    let .Some(offered) = content_type else { fail .MissingContentType }
+    let version: Version = Version.from_content_type(offered)?
+    if !version.is_supported() { fail .VersionOutOfRange(version) }
+    version
+}
+
+pub fn CoreVm.response_head(vm: CoreVm) -> ResponseHead {
+    ResponseHead {
+        status_code: 200,
+        headers: [Header { key: "content-type", value: vm.cx.version.content_type() }],
+        version: vm.cx.version,
+    }
+}
+
+pub fn CoreVm.state(vm: CoreVm) -> State { vm.phase.public_state() }
+
+/// The index of the last command issued; `-1` before the first.
+pub fn CoreVm.last_command_index(vm: CoreVm) -> i64 { vm.cx.journal.command_index() }
+
+// --- Input
+
+/// Takes bytes from the runtime, in chunks of any size. Tells whether they held a whole message.
+/// An error shows in the next operation.
+pub fn CoreVm.notify_input(mut vm: CoreVm, chunk: [u8]) -> bool needs { Wire } {
+    let made_progress: bool = false
+    vm.decoder.push(chunk)
+    loop {
+        let next = try vm.decoder.next()
+        match next {
+            .Ok(.None) => return made_progress,
+            .Ok(.Some(raw)) => {
+                made_progress = true
+                let received = try transition<()>(mut vm, { mut cx, move phase => received(mut cx, move phase, raw) })
+                if received is .Err(_) { return made_progress }
+            },
+            .Err(fault) => {
+                let _ = reject(mut vm, Error.from_fault(fault))
+                return true
+            },
+        }
+    }
+}
+
+priv fn received(mut cx: Context, move phase: Phase, raw: RawMessage<MessageType>) -> Result<(Phase, ()), Error> {
+    let outcome = try receive(mut cx, move phase, raw)
+    match move outcome {
+        .Ok(next) => .Ok((next, ())),
+        .Err(fault) => .Err(Error.from_fault(fault)),
+    }
+}
+
+/// The runtime sends nothing more. The VM then suspends instead of waiting for input.
+pub fn CoreVm.notify_input_closed(mut vm: CoreVm) needs { Wire } {
+    vm.cx.input_closed = true
+    // The error, if any, shows in the next operation.
+    let _ended = try transition<()>(mut vm, { mut _cx, move phase => input_ended(move phase) })
+}
+
+priv fn input_ended(move phase: Phase) -> Result<(Phase, ()), Error> {
+    let outcome = try receive_end(move phase)
+    match move outcome {
+        .Ok(next) => .Ok((next, ())),
+        .Err(fault) => .Err(Error.from_fault(fault)),
+    }
+}
+
+/// Fails the attempt with an error of the SDK or of user code.
+pub fn CoreVm.notify_error(mut vm: CoreVm, move error: Error, about: Option<CommandRelationship> = .None) needs { Wire } {
+    if error.behavior != .Retry && (try supports(vm.cx.version, "error behavior", .V7)) is .Err(fault) {
+        let _ = reject(mut vm, Error.from_fault(fault))
+        return
+    }
+    let reported: Error = error
+    if about is .Some(relationship) { reported.related_command = .Some(vm.cx.journal.resolve(relationship)) }
+    let _ = reject(mut vm, reported)
+}
+
+/// Whether the handler can start: the whole journal arrived.
+pub fn CoreVm.is_ready_to_execute(vm: CoreVm) -> bool fails { Error } {
+    match vm.phase {
+        .Idle | .Preflight(_) => false,
+        .Replaying(_) | .Processing(_) => true,
+        .Closed => fail Error.from_fault(vm.phase.unexpected("IsReadyToExecute")),
+        .Failed(error) => fail error.clone(),
+    }
+}
+
+// --- Results
+
+/// Whether `take_notification` has a result for the handle.
+pub fn CoreVm.is_completed(vm: CoreVm, handle: NotificationHandle) -> bool {
+    match vm.phase {
+        .Replaying(replay) => replay.results.is_ready(handle),
+        .Processing(live) => live.results.is_ready(handle),
+        _ => false,
+    }
+}
+
+/// Takes the result of the handle, once; `.None` while there is none.
+pub fn CoreVm.take_notification(mut vm: CoreVm, handle: NotificationHandle) -> Option<Value> needs { Wire } fails { Error } {
+    let value: Option<Value> = transition(mut vm, { mut _cx, move phase => try take(move phase, handle) })?
+    if value is .Some(.InvocationId(id)) {
+        // The handle won't tell it again, should the invocation be cancelled.
+        for i in 0..vm.children.len() {
+            if vm.children[i].handle == handle { vm.children[i].invocation_id = .Some(id.clone()) }
+        }
+    }
+    value
+}
+
+/// Tells what to do about the future the handler awaits. Fails with `SUSPENDED` when the
+/// invocation suspended instead.
+pub fn CoreVm.do_await(mut vm: CoreVm, move future: UnresolvedFuture) -> AwaitResponse needs { Wire } fails { Error } {
+    if vm.phase is .Processing(live) && live.ephemeral.any_ready() is .Some(id) { return .EphemeralNotificationReady(id) }
+    if vm.cx.options.implicit_cancellation is .Disabled { return advance(mut vm, future)? }
+
+    // A cancellation has to wake us too. A future of nothing never completes: it is left out.
+    let cancellation: UnresolvedFuture = .Single(CANCEL_HANDLE)
+    let awaits_nothing: bool = future is .Combined { combinator: .FirstCompleted, children } && children.is_empty()
+    let response: AwaitResponse = advance(mut vm, if awaits_nothing {
+        UnresolvedFuture.first_completed([cancellation])
+    } else {
+        UnresolvedFuture.first_completed([future, cancellation])
+    })?
+    if response == .AnyCompleted && vm.is_completed(CANCEL_HANDLE) { return cancel_children(mut vm)? }
+    response
+}
+
+priv fn advance(mut vm: CoreVm, move future: UnresolvedFuture) -> AwaitResponse needs { Wire } fails { Error } {
+    let response: Option<AwaitResponse> = transition(mut vm, { mut cx, move phase => try progress(cx, move phase, future.clone()) })?
+    response ?? fail Error.from_fault(.Suspended)
+}
+
+/// Hands the cancellation down to the invocations this one started, then to the handler. Before
+/// that, the SDK may have to wait to learn their ids.
+priv fn cancel_children(mut vm: CoreVm) -> AwaitResponse needs { Wire } fails { Error } {
+    for i in 0..vm.children.len() {
+        if vm.children[i].invocation_id.is_some() { continue }
+        let handle: NotificationHandle = vm.children[i].handle
+        let response: AwaitResponse = advance(mut vm, .Single(handle))?
+        if response != .AnyCompleted { return response }
+        let .Some(.InvocationId(id)) = vm.peek(handle) else {
+            fail reject(mut vm, Error.from_fault(.NotAnInvocationId))
+        }
+        vm.children[i].invocation_id = .Some(id)
+    }
+    for child in std.mem.take(mut vm.children) {
+        if child.invocation_id is .Some(id) { vm.sys_cancel_invocation(id)? }
+    }
+    let _ = vm.take_notification(CANCEL_HANDLE)?
+    .CancelSignalReceived
+}
+
+priv fn CoreVm.peek(vm: CoreVm, handle: NotificationHandle) -> Option<Value> {
+    match vm.phase {
+        .Replaying(replay) => replay.results.peek(handle),
+        .Processing(live) => live.results.peek(handle),
+        _ => .None,
+    }
+}
+
+// --- Operations of the handler
+
+/// The input of the invocation, the first command of every journal.
+pub fn CoreVm.sys_input(mut vm: CoreVm) -> Input needs { Wire } fails { Error } {
+    transition(mut vm, { mut cx, move phase => try replay_input(mut cx, move phase) })?
+}
+
+/// The input is recorded by the runtime, so it is only ever replayed.
+priv fn replay_input(mut cx: Context, move phase: Phase) -> (Phase, Input) fails { Error } {
+    cx.journal.advance(.InputCommand, "")
+    match move phase {
+        .Replaying(replay) => {
+            let issued = restate.pb.InputCommandMessage {}
+            let message = replay_command(mut replay, cx, issued, true) catch {
+                fault => fail Error.from_fault(fault).about(cx.journal.last_command()),
+            }
+            let info = cx.started() catch { fault => fail Error.from_fault(fault) }
+            let input = Input {
+                invocation_id: info.debug_id.clone(),
+                random_seed: info.seed(),
+                key: info.key.clone(),
+                headers: message.headers.map { h => Header { key: h.key.clone(), value: h.value.clone() } },
+                input: if message.value is .Some(value) { value.content.clone() } else { [] },
+                r#scope: info.r#scope.clone(),
+                limit_key: info.limit_key.clone(),
+                idempotency_key: info.idempotency_key.clone(),
+            }
+            (settle(move replay), input)
+        },
+        other => fail Error.from_fault(other.unexpected("${CommandType.Input}")).about(cx.journal.last_command()),
+    }
+}
+
+pub fn CoreVm.sys_state_get(mut vm: CoreVm, key: str, name: str = "", options: PayloadOptions = PayloadOptions {}) -> NotificationHandle needs { Wire } fails { Error } {
+    transition(mut vm, { mut cx, move phase => try state_get(mut cx, move phase, key, name, options) })?
+}
+
+pub fn CoreVm.sys_state_get_keys(mut vm: CoreVm, name: str = "") -> NotificationHandle needs { Wire } fails { Error } {
+    transition(mut vm, { mut cx, move phase => try state_get_keys(mut cx, move phase, name) })?
+}
+
+/// Reads a key without recording it in the journal, for use inside of a run. Since V8.
+pub fn CoreVm.ephemeral_state_get(mut vm: CoreVm, key: str) -> EphemeralId needs { Wire } fails { Error } {
+    supports(vm.cx.version, "ephemeral state get", .V8) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    transition(mut vm, { mut cx, move phase => try read_ephemeral(cx, move phase, key) })?
+}
+
+/// Takes the result of an ephemeral command, once; `.None` while there is none.
+pub fn CoreVm.take_ephemeral_notification(mut vm: CoreVm, id: EphemeralId) -> Option<Value> needs { Wire } fails { Error } {
+    transition(mut vm, { mut _cx, move phase => try take_ephemeral(move phase, id) })?
+}
+
+pub fn CoreVm.sys_state_set(mut vm: CoreVm, key: str, value: Vec<u8>, name: str = "", options: PayloadOptions = PayloadOptions {}) needs { Wire } fails { Error } {
+    let command = restate.pb.SetStateCommandMessage {
+        name: name.clone(), key: bytes_of(key), value: .Some(restate.pb.Value { content: value.clone() }),
+    }
+    transition(mut vm, { mut cx, move phase =>
+        let changed: Phase = with_state(move phase, { mut state => state.set(key, value) })
+        try issue_only(mut cx, move changed, command, options)
+    })?
+}
+
+pub fn CoreVm.sys_state_clear(mut vm: CoreVm, key: str, name: str = "") needs { Wire } fails { Error } {
+    let command = restate.pb.ClearStateCommandMessage { name: name.clone(), key: bytes_of(key) }
+    transition(mut vm, { mut cx, move phase =>
+        let changed: Phase = with_state(move phase, { mut state => state.clear(key) })
+        try issue_only(mut cx, move changed, command, PayloadOptions {})
+    })?
+}
+
+pub fn CoreVm.sys_state_clear_all(mut vm: CoreVm, name: str = "") needs { Wire } fails { Error } {
+    let command = restate.pb.ClearAllStateCommandMessage { name: name.clone() }
+    transition(mut vm, { mut cx, move phase =>
+        let changed: Phase = with_state(move phase, { mut state => state.clear_all() })
+        try issue_only(mut cx, move changed, command, PayloadOptions {})
+    })?
+}
+
+/// Sleeps until `wake_up_time`, counted from the Unix epoch.
+pub fn CoreVm.sys_sleep(mut vm: CoreVm, wake_up_time: Duration, name: str = "") -> NotificationHandle needs { Wire } fails { Error } {
+    let .Some(millis) = wake_up_time.to_millis() else {
+        fail reject(mut vm, Error.from_fault(.DurationOutOfBounds { what: "sleep duration" }))
+    }
+    let id: u32 = vm.cx.journal.new_completion_id()
+    completable(mut vm, restate.pb.SleepCommandMessage { wake_up_time: millis, result_completion_id: id, name: name.clone() }, id)?
+}
+
+/// Issues a command whose result arrives as completion `id`.
+priv fn completable<M: Message + Command>(mut vm: CoreVm, command: M, id: u32, options: PayloadOptions = PayloadOptions {}) -> NotificationHandle needs { Wire } fails { Error } {
+    transition(mut vm, { mut cx, move phase => try issue_completable(mut cx, move phase, command, id, options) })?
+}
+
+/// Issues a command without a result.
+priv fn only<M: Message + Command>(mut vm: CoreVm, command: M, options: PayloadOptions = PayloadOptions {}) needs { Wire } fails { Error } {
+    transition(mut vm, { mut cx, move phase => try issue_only(mut cx, move phase, command, options) })?
+}
+
+priv fn check_target(version: Version, target: Target) fails { Fault } {
+    if target.idempotency_key is .Some(key) && key.is_empty() { fail .EmptyIdempotencyKey }
+    if target.r#scope is .Some(scope_name) && scope_name.is_empty() { fail .EmptyScope }
+    if target.limit_key is .Some(key) && key.is_empty() { fail .EmptyLimitKey }
+    if target.r#scope.is_some() { supports(version, "scope", .V7)? }
+    if target.limit_key.is_some() { supports(version, "limit key", .V7)? }
+    if target.affinity != .None { supports(version, "deployment affinity", .V9)? }
+}
+
+priv fn DeploymentAffinity.to_pb(affinity: DeploymentAffinity) -> restate.pb.DeploymentAffinity {
+    match affinity { .None => .None, .Preferred => .Preferred, .Required => .Required }
+}
+
+priv fn headers_to_pb(headers: Vec<Header>) -> Vec<restate.pb.Header> {
+    headers.map { h => restate.pb.Header { key: h.key.clone(), value: h.value.clone() } }
+}
+
+/// Calls a handler, and gives back the handles of its invocation id and of its result.
+pub fn CoreVm.sys_call(mut vm: CoreVm, target: Target, input: Vec<u8>, name: str = "", options: PayloadOptions = PayloadOptions {}) -> CallHandle needs { Wire } fails { Error } {
+    check_target(vm.cx.version, target) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    let id_completion: u32 = vm.cx.journal.new_completion_id()
+    let result_completion: u32 = vm.cx.journal.new_completion_id()
+    let command = restate.pb.CallCommandMessage {
+        service_name: target.service_name.clone(),
+        handler_name: target.handler_name.clone(),
+        key: target.key.clone() ?? "",
+        idempotency_key: target.idempotency_key.clone(),
+        r#scope: target.r#scope.clone(),
+        limit_key: target.limit_key.clone(),
+        affinity: target.affinity.to_pb(),
+        headers: headers_to_pb(target.headers),
+        parameter: input.clone(),
+        invocation_id_notification_idx: id_completion,
+        name: name.clone(),
+        result_completion_id: result_completion,
+    }
+    let handles: CallHandle = transition(mut vm, { mut cx, move phase => try issue_call(mut cx, move phase, command, id_completion, result_completion, options) })?
+    if vm.cx.options.implicit_cancellation is .Enabled { calls: true, .. } { vm.children.push(Child { handle: handles.invocation_id }) }
+    handles
+}
+
+priv fn issue_call(mut cx: Context, move phase: Phase, command: restate.pb.CallCommandMessage, id_completion: u32, result_completion: u32, options: PayloadOptions) -> (Phase, CallHandle) needs { Wire } fails { Error } {
+    let (issued, invocation_id) = issue_completable(mut cx, move phase, command, id_completion, options)?
+    let (next, result) = with_handle(move issued, .Completion(result_completion), "call") catch { fault => fail Error.from_fault(fault) }
+    (next, CallHandle { invocation_id, result })
+}
+
+/// Has a handler invoked, without waiting for its result, and gives back the handle of the
+/// invocation id. `invoke_time` counts from the Unix epoch; zero is now.
+pub fn CoreVm.sys_send(mut vm: CoreVm, target: Target, input: Vec<u8>, invoke_time: Option<Duration> = .None, name: str = "", options: PayloadOptions = PayloadOptions {}) -> NotificationHandle needs { Wire } fails { Error } {
+    check_target(vm.cx.version, target) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    let .Some(millis) = (invoke_time ?? Duration.zero()).to_millis() else {
+        fail reject(mut vm, Error.from_fault(.DurationOutOfBounds { what: "send delay" }))
+    }
+    let id: u32 = vm.cx.journal.new_completion_id()
+    let handle: NotificationHandle = completable(mut vm, restate.pb.OneWayCallCommandMessage {
+        service_name: target.service_name.clone(),
+        handler_name: target.handler_name.clone(),
+        key: target.key.clone() ?? "",
+        idempotency_key: target.idempotency_key.clone(),
+        r#scope: target.r#scope.clone(),
+        limit_key: target.limit_key.clone(),
+        affinity: target.affinity.to_pb(),
+        headers: headers_to_pb(target.headers),
+        parameter: input.clone(),
+        invoke_time: millis,
+        invocation_id_notification_idx: id,
+        name: name.clone(),
+    }, id, options)?
+    if vm.cx.options.implicit_cancellation is .Enabled { one_way_calls: true, .. } { vm.children.push(Child { handle }) }
+    handle
+}
+
+priv fn check_failure(version: Version, value: NonEmptyValue) fails { Fault } {
+    if value is .Failure(failure) && !failure.metadata.is_empty() { supports(version, "terminal error metadata", .V6)? }
+}
+
+/// Creates an awakeable: its id, for others to complete it with, and the handle of its result.
+pub fn CoreVm.sys_awakeable(mut vm: CoreVm) -> AwakeableHandle needs { Wire } fails { Error } {
+    let signal: u32 = vm.cx.journal.new_signal_id()
+    let handle: NotificationHandle = signal_handle(mut vm, .Signal(signal), "awakeable")?
+    let info = vm.cx.started() catch { fault => fail Error.from_fault(fault) }
+    AwakeableHandle { id: info.awakeable_id(signal), handle }
+}
+
+/// The handle of the next delivery of a named signal.
+pub fn CoreVm.create_signal_handle(mut vm: CoreVm, name: str) -> NotificationHandle needs { Wire } fails { Error } {
+    signal_handle(mut vm, .NamedSignal(name.clone()), "named awakeable")?
+}
+
+priv fn signal_handle(mut vm: CoreVm, move id: NotificationId, move event: str) -> NotificationHandle needs { Wire } fails { Error } {
+    transition(mut vm, { mut _cx, move phase => try new_signal_handle(move phase, id, event) })?
+}
+
+priv fn new_signal_handle(move phase: Phase, id: NotificationId, event: str) -> (Phase, NotificationHandle) fails { Error } {
+    with_handle(move phase, id.clone(), event.clone()) catch { fault => fail Error.from_fault(fault) }
+}
+
+pub fn CoreVm.sys_complete_awakeable(mut vm: CoreVm, id: str, value: NonEmptyValue, options: PayloadOptions = PayloadOptions {}) needs { Wire } fails { Error } {
+    check_failure(vm.cx.version, value) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    only(mut vm, restate.pb.CompleteAwakeableCommandMessage {
+        awakeable_id: id.clone(),
+        result: match value {
+            .Success(bytes) => .Some(.Value(restate.pb.Value { content: bytes.clone() })),
+            .Failure(failure) => .Some(.Failure(failure_to_pb(failure))),
+        },
+    }, options)?
+}
+
+/// Sends a named signal to another invocation.
+pub fn CoreVm.sys_complete_signal(mut vm: CoreVm, target_invocation_id: str, signal_name: str, value: NonEmptyValue) needs { Wire } fails { Error } {
+    check_failure(vm.cx.version, value) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    only(mut vm, restate.pb.SendSignalCommandMessage {
+        target_invocation_id: target_invocation_id.clone(),
+        signal_id: .Some(.Name(signal_name.clone())),
+        result: match value {
+            .Success(bytes) => .Some(.Value(restate.pb.Value { content: bytes.clone() })),
+            .Failure(failure) => .Some(.Failure(failure_to_pb(failure))),
+        },
+    })?
+}
+
+pub fn CoreVm.sys_cancel_invocation(mut vm: CoreVm, target_invocation_id: str) needs { Wire } fails { Error } {
+    only(mut vm, restate.pb.SendSignalCommandMessage {
+        target_invocation_id: target_invocation_id.clone(),
+        signal_id: .Some(.Idx(CANCEL_SIGNAL)),
+        result: .Some(.Void(restate.pb.Void {})),
+    })?
+}
+
+/// The result of the promise, once it is completed.
+pub fn CoreVm.sys_get_promise(mut vm: CoreVm, key: str) -> NotificationHandle needs { Wire } fails { Error } {
+    let id: u32 = vm.cx.journal.new_completion_id()
+    completable(mut vm, restate.pb.GetPromiseCommandMessage { key: key.clone(), result_completion_id: id }, id)?
+}
+
+/// The result of the promise as it is now, `.Void` when it isn't completed.
+pub fn CoreVm.sys_peek_promise(mut vm: CoreVm, key: str) -> NotificationHandle needs { Wire } fails { Error } {
+    let id: u32 = vm.cx.journal.new_completion_id()
+    completable(mut vm, restate.pb.PeekPromiseCommandMessage { key: key.clone(), result_completion_id: id }, id)?
+}
+
+pub fn CoreVm.sys_complete_promise(mut vm: CoreVm, key: str, value: NonEmptyValue, options: PayloadOptions = PayloadOptions {}) -> NotificationHandle needs { Wire } fails { Error } {
+    check_failure(vm.cx.version, value) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    let id: u32 = vm.cx.journal.new_completion_id()
+    completable(mut vm, restate.pb.CompletePromiseCommandMessage {
+        key: key.clone(),
+        result_completion_id: id,
+        completion: match value {
+            .Success(bytes) => .Some(.CompletionValue(restate.pb.Value { content: bytes.clone() })),
+            .Failure(failure) => .Some(.CompletionFailure(failure_to_pb(failure))),
+        },
+    }, id, options)?
+}
+
+/// Records a run. Its closure is executed when `do_await` says so.
+pub fn CoreVm.sys_run(mut vm: CoreVm, name: str) -> RunHandle needs { Wire } fails { Error } {
+    transition(mut vm, { mut cx, move phase => try run(mut cx, move phase, name) })?
+}
+
+/// Proposes how the closure of a run ended. A retryable failure ends the attempt, until the policy
+/// gives up.
+pub fn CoreVm.propose_run_completion(mut vm: CoreVm, handle: NotificationHandle, move result: RunExitResult, policy: RetryPolicy = .Infinite) needs { Wire } fails { Error } {
+    let has_metadata: bool = match result {
+        .Success(_) => false,
+        .TerminalFailure(failure) => !failure.metadata.is_empty(),
+        .RetryableFailure { error, .. } => !error.metadata.is_empty(),
+    }
+    if has_metadata {
+        supports(vm.cx.version, "terminal error metadata", .V6) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    }
+    if policy.should_pause_on_max_attempts() {
+        supports(vm.cx.version, "pause", .V7) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    }
+    transition(mut vm, { mut cx, move phase => try propose(cx, move phase, handle, result.clone(), policy) })?
+}
+
+priv fn check_attach_target(version: Version, target: AttachTarget) fails { Fault } {
+    let named: Option<str> = match target {
+        .InvocationId(_) => .None,
+        .Workflow { r#scope: s, .. } => s.clone(),
+        .IdempotentRequest { r#scope: s, .. } => s.clone(),
+    }
+    if named is .Some(scope_name) {
+        if scope_name.is_empty() { fail .EmptyScope }
+        supports(version, "scope", .V7)?
+    }
+}
+
+/// Waits for the result of another invocation.
+pub fn CoreVm.sys_attach_invocation(mut vm: CoreVm, target: AttachTarget) -> NotificationHandle needs { Wire } fails { Error } {
+    check_attach_target(vm.cx.version, target) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    let id: u32 = vm.cx.journal.new_completion_id()
+    completable(mut vm, restate.pb.AttachInvocationCommandMessage {
+        result_completion_id: id,
+        target: match target {
+            .InvocationId(invocation) => .Some(.InvocationId(invocation.clone())),
+            .Workflow { name, key, r#scope: s } => .Some(.WorkflowTarget(workflow_target(name, key, s))),
+            .IdempotentRequest { service_name, service_key, handler_name, idempotency_key, r#scope: s } =>
+                .Some(.IdempotentRequestTarget(request_target(service_name, service_key, handler_name, idempotency_key, s))),
+        },
+    }, id)?
+}
+
+/// The result of another invocation as it is now, `.Void` while it runs.
+pub fn CoreVm.sys_get_invocation_output(mut vm: CoreVm, target: AttachTarget) -> NotificationHandle needs { Wire } fails { Error } {
+    check_attach_target(vm.cx.version, target) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    let id: u32 = vm.cx.journal.new_completion_id()
+    completable(mut vm, restate.pb.GetInvocationOutputCommandMessage {
+        result_completion_id: id,
+        target: match target {
+            .InvocationId(invocation) => .Some(.InvocationId(invocation.clone())),
+            .Workflow { name, key, r#scope: s } => .Some(.WorkflowTarget(workflow_target(name, key, s))),
+            .IdempotentRequest { service_name, service_key, handler_name, idempotency_key, r#scope: s } =>
+                .Some(.IdempotentRequestTarget(request_target(service_name, service_key, handler_name, idempotency_key, s))),
+        },
+    }, id)?
+}
+
+priv fn workflow_target(name: str, key: str, scope_name: Option<str>) -> restate.pb.WorkflowTarget {
+    restate.pb.WorkflowTarget { workflow_name: name.clone(), workflow_key: key.clone(), r#scope: scope_name.clone() }
+}
+
+priv fn request_target(service_name: str, service_key: Option<str>, handler_name: str, idempotency_key: str, scope_name: Option<str>) -> restate.pb.IdempotentRequestTarget {
+    restate.pb.IdempotentRequestTarget {
+        service_name: service_name.clone(), service_key: service_key.clone(), handler_name: handler_name.clone(),
+        idempotency_key: idempotency_key.clone(), r#scope: scope_name.clone(),
+    }
+}
+
+/// Records the result of the invocation. `sys_end` then ends it.
+pub fn CoreVm.sys_write_output(mut vm: CoreVm, value: NonEmptyValue, options: PayloadOptions = PayloadOptions {}) needs { Wire } fails { Error } {
+    check_failure(vm.cx.version, value) catch { fault => fail reject(mut vm, Error.from_fault(fault)) }
+    only(mut vm, restate.pb.OutputCommandMessage {
+        result: match value {
+            .Success(bytes) => .Some(.Value(restate.pb.Value { content: bytes.clone() })),
+            .Failure(failure) => .Some(.Failure(failure_to_pb(failure))),
+        },
+    }, options)?
+}
+
+pub fn CoreVm.sys_end(mut vm: CoreVm) needs { Wire } fails { Error } {
+    transition(mut vm, { mut _cx, move phase => try end(move phase) })?
+}

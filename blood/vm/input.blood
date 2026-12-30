@@ -1,0 +1,114 @@
+/// What arrives from the runtime. Nothing here can write: no function declares `Wire`.
+namespace restate;
+
+/// Takes one message.
+pub fn receive(mut cx: Context, move phase: Phase, raw: RawMessage<MessageType>) -> Phase fails { Fault } {
+    match raw.header.ty {
+        .Start => start(mut cx, phase, raw)?,
+        .ProposeRunCompletionAck => receive_run_ack(move phase, raw)?,
+        .GetStateEphemeralNotification => receive_ephemeral(move phase, raw)?,
+        ty => if ty.is_command() { receive_command(cx, move phase, raw)? }
+            else if ty.is_notification() { receive_notification(cx, move phase, raw)? }
+            else { fail .UnexpectedInputMessage },
+    }
+}
+
+/// The input ended: a problem only while part of the journal is missing.
+pub fn receive_end(move phase: Phase) -> Phase fails { Fault } {
+    match move phase {
+        .Idle | .Preflight(_) => fail .InputClosedWhileWaitingEntries,
+        other => other,
+    }
+}
+
+priv fn start(mut cx: Context, phase: Phase, raw: RawMessage<MessageType>) -> Phase fails { Fault } {
+    if !(phase is .Idle) { fail phase.unexpected("NewStartMessage") }
+    let message: restate.pb.StartMessage = raw.decode_to<restate.pb.StartMessage>(0)?
+    let state = EagerState.new(message.partial_state)
+    for entry in message.state_map {
+        let key: str = std.bytes.to_str(entry.key.view_of()) catch { bad => fail .BadEagerStateKey { at: bad.at } }
+        state.set(key, entry.value)
+    }
+    let v7: bool = cx.version >= .V7
+    cx.start = .Some(StartInfo {
+        id: message.id.clone(),
+        debug_id: message.debug_id.clone(),
+        key: message.key.clone(),
+        known_entries: message.known_entries,
+        retry_count_since_last_stored_entry: message.retry_count_since_last_stored_entry,
+        millis_since_last_stored_entry: message.duration_since_last_stored_entry,
+        random_seed: if cx.version >= .V6 { .Some(message.random_seed) } else { .None },
+        r#scope: if v7 { message.r#scope.clone() } else { .None },
+        limit_key: if v7 { message.limit_key.clone() } else { .None },
+        idempotency_key: if v7 { message.idempotency_key.clone() } else { .None },
+    })
+    if message.known_entries == 0 { fail .KnownEntriesIsZero }
+    .Preflight(Preflight { commands: std.VecDeque.new(), results: AsyncResults.new(cx.options.signal_delivery), state })
+}
+
+priv fn receive_command(cx: Context, move phase: Phase, raw: RawMessage<MessageType>) -> Phase fails { Fault } {
+    match move phase {
+        .Preflight(preflight) => {
+            preflight.commands.push_back(raw.clone())
+            count_entry(cx, preflight)?
+        },
+        _ => fail .UnexpectedEntryMessage,
+    }
+}
+
+priv fn receive_notification(cx: Context, move phase: Phase, raw: RawMessage<MessageType>) -> Phase fails { Fault } {
+    match move phase {
+        .Preflight(preflight) => {
+            preflight.results.enqueue(raw.decode_notification()?)
+            count_entry(cx, preflight)?
+        },
+        .Replaying(replay) => {
+            replay.results.enqueue(raw.decode_notification()?)
+            .Replaying(replay)
+        },
+        .Processing(live) => {
+            live.results.enqueue(raw.decode_notification()?)
+            .Processing(live)
+        },
+        // It crossed the end of the invocation on its way.
+        .Closed => .Closed,
+        other => fail other.unexpected("NewNotificationMessage"),
+    }
+}
+
+/// The handler can start once the whole journal is there, commands and notifications.
+priv fn count_entry(cx: Context, move preflight: Preflight) -> Phase fails { Fault } {
+    preflight.received += 1
+    if preflight.received < cx.started()?.known_entries { return .Preflight(preflight) }
+    let Preflight { commands, results, state, .. } = move preflight
+    .Replaying(Replay { commands, runs: Runs {}, results, state })
+}
+
+priv fn receive_run_ack(move phase: Phase, raw: RawMessage<MessageType>) -> Phase fails { Fault } {
+    match move phase {
+        .Processing(live) => {
+            let ack: restate.pb.ProposeRunCompletionAckMessage = raw.decode_to<restate.pb.ProposeRunCompletionAckMessage>(0)?
+            live.results.ack(ack.completion_id)?
+            .Processing(live)
+        },
+        .Closed => .Closed,
+        other => fail other.unexpected("NewProposeRunCompletionAckMessage"),
+    }
+}
+
+priv fn receive_ephemeral(move phase: Phase, raw: RawMessage<MessageType>) -> Phase fails { Fault } {
+    match move phase {
+        .Processing(live) => {
+            let answer: restate.pb.GetStateEphemeralNotificationMessage = raw.decode_to<restate.pb.GetStateEphemeralNotificationMessage>(0)?
+            let value: Value = match answer.result {
+                .Some(.Void(_)) => .Void,
+                .Some(.Value(value)) => .Success(value.content.clone()),
+                .None => fail .EmptyEphemeralState,
+            }
+            live.ephemeral.complete(EphemeralId { raw: answer.ephemeral_completion_id }, value)
+            .Processing(live)
+        },
+        .Closed => .Closed,
+        other => fail other.unexpected("NewGetStateEphemeralNotificationMessage"),
+    }
+}

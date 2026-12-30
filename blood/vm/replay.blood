@@ -1,0 +1,138 @@
+/// Replaying: what the handler issues is compared with what the journal holds. Nothing here can
+/// write: no function declares `Wire`.
+namespace restate;
+
+/// Takes the next recorded command, which must be the one the handler issues.
+priv fn replay_command<M: Message + Command>(mut replay: Replay, cx: Context, issued: M, ignore_payload: bool) -> M fails { Fault } {
+    let expected: MessageType = type_of(issued)
+    let .Some(raw) = replay.commands.pop_front() else { fail .JournalExhausted { expected } }
+    let recorded: M = raw.decode_to<M>(cx.journal.command_index())?
+    check_same(cx, recorded, issued, ignore_payload)?
+    recorded
+}
+
+priv fn check_same<M: Message + Command>(cx: Context, recorded: M, issued: M, ignore_payload: bool) fails { Fault } {
+    if Command.matches(recorded, issued, ignore_payload) { return }
+    let ty: MessageType = type_of(issued)
+    let diff: str = ""
+    Command.describe_difference(recorded, issued, mut diff)
+    fail .CommandMismatch { index: cx.journal.command_index(), ty, diff }
+}
+
+/// Whether replay leaves payloads out of the comparison.
+priv fn ignores_payload(cx: Context, options: PayloadOptions) -> bool {
+    !cx.options.check_payloads || options.unstable_serialization
+}
+
+/// Replays reading a key: an earlier attempt knew the value, and recorded it with the command, or
+/// asked the runtime, and the result is a notification.
+priv fn replay_state_get(mut replay: Replay, mut cx: Context, key: str, name: str, completion: u32, options: PayloadOptions) -> NotificationHandle fails { Fault } {
+    let handle: NotificationHandle = replay.results.new_handle(.Completion(completion))
+    let ignore: bool = ignores_payload(cx, options)
+    let .Some(raw) = replay.commands.pop_front() else { fail .JournalExhausted { expected: .GetLazyStateCommand } }
+    match raw.header.ty {
+        .GetEagerStateCommand => {
+            cx.journal.set_type(.GetEagerStateCommand)
+            let recorded: restate.pb.GetEagerStateCommandMessage = raw.decode_to<restate.pb.GetEagerStateCommandMessage>(cx.journal.command_index())?
+            check_same(cx, recorded, restate.pb.GetEagerStateCommandMessage {
+                name: name.clone(), key: bytes_of(key), result: recorded.result.clone(),
+            }, ignore)?
+            let result: Value = match recorded.result {
+                .Some(.Void(_)) => .Void,
+                .Some(.Value(value)) => .Success(value.content.clone()),
+                .None => fail .EmptyEagerState,
+            }
+            replay.results.deliver(Notification { id: .Completion(completion), result })
+        },
+        .GetLazyStateCommand => {
+            cx.journal.set_type(.GetLazyStateCommand)
+            let recorded: restate.pb.GetLazyStateCommandMessage = raw.decode_to<restate.pb.GetLazyStateCommandMessage>(cx.journal.command_index())?
+            check_same(cx, recorded, restate.pb.GetLazyStateCommandMessage {
+                name: name.clone(), key: bytes_of(key), result_completion_id: completion,
+            }, ignore)?
+        },
+        other => fail .CommandTypeMismatch { index: cx.journal.command_index(), recorded: other, issued: .GetLazyStateCommand },
+    }
+    handle
+}
+
+/// Replays listing the keys, recorded in either of two forms like reading one.
+priv fn replay_state_get_keys(mut replay: Replay, mut cx: Context, name: str, completion: u32) -> NotificationHandle fails { Fault } {
+    let handle: NotificationHandle = replay.results.new_handle(.Completion(completion))
+    let ignore: bool = !cx.options.check_payloads
+    let .Some(raw) = replay.commands.pop_front() else { fail .JournalExhausted { expected: .GetLazyStateKeysCommand } }
+    match raw.header.ty {
+        .GetEagerStateKeysCommand => {
+            cx.journal.set_type(.GetEagerStateKeysCommand)
+            let recorded: restate.pb.GetEagerStateKeysCommandMessage = raw.decode_to<restate.pb.GetEagerStateKeysCommandMessage>(cx.journal.command_index())?
+            check_same(cx, recorded, restate.pb.GetEagerStateKeysCommandMessage {
+                name: name.clone(), value: recorded.value.clone(),
+            }, ignore)?
+            let .Some(keys) = recorded.value else { fail .EmptyEagerStateKeys }
+            replay.results.deliver(Notification { id: .Completion(completion), result: .StateKeys(state_keys_from_pb(keys)) })
+        },
+        .GetLazyStateKeysCommand => {
+            cx.journal.set_type(.GetLazyStateKeysCommand)
+            let recorded: restate.pb.GetLazyStateKeysCommandMessage = raw.decode_to<restate.pb.GetLazyStateKeysCommandMessage>(cx.journal.command_index())?
+            check_same(cx, recorded, restate.pb.GetLazyStateKeysCommandMessage {
+                name: name.clone(), result_completion_id: completion,
+            }, ignore)?
+        },
+        other => fail .CommandTypeMismatch { index: cx.journal.command_index(), recorded: other, issued: .GetLazyStateKeysCommand },
+    }
+    handle
+}
+
+/// Awaits while replaying, when the journal has to hold what completes the future. If it doesn't,
+/// the code changed:
+///
+/// 1. replaying ends with the last recorded command, so at least one more is recorded;
+/// 2. the attempt that recorded it got past this await, with the results that are in the journal;
+/// 3. those results don't complete the future: that attempt didn't have this await.
+priv fn replay_await(mut replay: Replay, cx: Context, move future: UnresolvedFuture) fails { Error } {
+    let .Some(pending) = replay.results.advance(future) else { return }
+    let ids: Vec<NotificationId> = []
+    let described: Map<NotificationId, str> = Map.new()
+    let related: Option<CommandMetadata> = .None
+    for handle in pending.future.handles() {
+        let .Some(id) = replay.results.id_of(handle) else { continue }
+        if ids.contains(id) { continue }
+        if replay.runs.command_of(handle) is .Some(command) {
+            described.insert(id.clone(), "$command")
+            related = .Some(command)
+        }
+        ids.push(id)
+    }
+    ids.sort_by { a, b => a.order_in_error(b) }
+    let awaited: Vec<str> = []
+    for id in ids {
+        awaited.push(described.get_cloned(id) ?? match id {
+            .Completion(n) => "completion id $n",
+            .NamedSignal(name) => "Named signal: $name",
+            .Signal(n) => if n == CANCEL_SIGNAL { "Cancellation" }
+                else if n > 16 && cx.start is .Some(info) { "Awakeable ${info.awakeable_id(n)}" }
+                else { "signal [$n]" },
+        })
+    }
+    let error = Error.from_fault(.AwaitNotReplayable { awaited })
+    error.related_command = related
+    fail error
+}
+
+/// Completions first, then named signals, then awakeables, and the cancel signal last.
+priv fn NotificationId.order_in_error(a: NotificationId, b: NotificationId) -> std.Ordering {
+    match (a, b) {
+        (.Completion(x), .Completion(y)) => std.Ord.cmp(x, y),
+        (.NamedSignal(x), .NamedSignal(y)) => std.Ord.cmp(x, y),
+        (.Signal(x), .Signal(y)) => {
+            if x == y { return .Equal }
+            if x == CANCEL_SIGNAL { return .Greater }
+            if y == CANCEL_SIGNAL { return .Less }
+            std.Ord.cmp(x, y)
+        },
+        (.Completion(_), _) => .Less,
+        (_, .Completion(_)) => .Greater,
+        (.NamedSignal(_), .Signal(_)) => .Less,
+        (.Signal(_), .NamedSignal(_)) => .Greater,
+    }
+}

@@ -1,0 +1,96 @@
+/// The life of an invocation, as a type. Each phase owns what exists only in it: there are no
+/// recorded commands to look for once they are replayed, and no output from a phase that has none.
+///
+///     Idle -> Preflight -> Replaying -> Processing -> Closed
+///
+/// and from each to `Failed`. A transition takes the phase and gives back the next one, so that
+/// no two parts of the VM can disagree on where it is. `models/lifecycle_tests.blood` checks this
+/// graph, and that the VM follows it.
+namespace restate;
+
+/// The journal to replay is arriving.
+pub struct Preflight {
+    priv received: u32 = 0,
+    priv commands: std.VecDeque<RawMessage<MessageType>>,
+    priv results: AsyncResults,
+    priv state: EagerState,
+}
+
+/// The handler reissues the commands of the journal. Never without a command left to replay, but
+/// for a journal that has none.
+pub struct Replay {
+    priv commands: std.VecDeque<RawMessage<MessageType>>,
+    priv runs: Runs,
+    priv results: AsyncResults,
+    priv state: EagerState,
+}
+
+/// The handler goes where no attempt went before.
+pub struct Live {
+    /// Whether no command was issued since the replay: the retry count of the runtime is about
+    /// the entry after the journal.
+    priv on_first_entry: bool = true,
+    priv runs: Runs,
+    priv results: AsyncResults,
+    priv state: EagerState,
+    priv ephemeral: EphemeralCommands = EphemeralCommands {},
+}
+
+pub enum Phase {
+    /// Nothing arrived yet.
+    Idle
+    Preflight(Preflight)
+    Replaying(Replay)
+    Processing(Live)
+    /// The invocation ended or suspended.
+    Closed
+    /// Every call fails with the error that ended the attempt.
+    Failed(Error)
+}
+
+/// What stays the same from phase to phase.
+pub struct Context {
+    pub version: Version,
+    pub options: VmOptions,
+    pub start: Option<StartInfo> = .None,
+    pub journal: Journal = Journal {},
+    pub input_closed: bool = false,
+}
+
+priv fn Phase.name(phase: Phase) -> str {
+    match phase {
+        .Idle => "WaitingStart",
+        .Preflight(_) => "WaitingReplayEntries",
+        .Replaying(_) => "Replaying",
+        .Processing(_) => "Processing",
+        .Closed => "Closed",
+        .Failed(_) => "Failed",
+    }
+}
+
+/// The fault of asking for `event` in a phase that doesn't have it.
+pub fn Phase.unexpected(phase: Phase, move event: str) -> Fault {
+    if phase is .Closed { .Closed { event } } else { .UnexpectedState { state: phase.name(), event } }
+}
+
+pub fn Phase.public_state(phase: Phase) -> State {
+    match phase {
+        .Idle | .Preflight(_) => .WaitingPreFlight,
+        .Replaying(_) => .Replaying,
+        .Processing(_) => .Processing,
+        .Closed | .Failed(_) => .Closed,
+    }
+}
+
+/// The replay goes on while commands are left, and is over with the last one.
+priv fn settle(move replay: Replay) -> Phase {
+    if !replay.commands.is_empty() { return .Replaying(replay) }
+    let Replay { runs, results, state, .. } = move replay
+    .Processing(Live { runs, results, state })
+}
+
+/// The start info, there since the first message.
+pub fn Context.started(cx: Context) -> view StartInfo fails { Fault } {
+    let .Some(info) = cx.start else { fail .UnexpectedState { state: "WaitingStart", event: "StartInfo" } }
+    info
+}

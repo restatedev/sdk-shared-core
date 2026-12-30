@@ -1,0 +1,296 @@
+/// Ties every generated message to its message type.
+namespace restate;
+
+impl Message for restate.pb.StartMessage {
+    fn message_type() -> MessageType { .Start }
+    fn encoded_len(m: Self) -> u64 { restate.pb.StartMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.StartMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.StartMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.SuspensionMessage {
+    fn message_type() -> MessageType { .Suspension }
+    fn encoded_len(m: Self) -> u64 { restate.pb.SuspensionMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.SuspensionMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.SuspensionMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.ErrorMessage {
+    fn message_type() -> MessageType { .Error }
+    fn encoded_len(m: Self) -> u64 { restate.pb.ErrorMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.ErrorMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.ErrorMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.EndMessage {
+    fn message_type() -> MessageType { .End }
+    fn encoded_len(m: Self) -> u64 { restate.pb.EndMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.EndMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.EndMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.CommandAckMessage {
+    fn message_type() -> MessageType { .CommandAck }
+    fn encoded_len(m: Self) -> u64 { restate.pb.CommandAckMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.CommandAckMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.CommandAckMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.ProposeRunCompletionMessage {
+    fn message_type() -> MessageType { .ProposeRunCompletion }
+    fn encoded_len(m: Self) -> u64 { restate.pb.ProposeRunCompletionMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.ProposeRunCompletionMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.ProposeRunCompletionMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.AwaitingOnMessage {
+    fn message_type() -> MessageType { .AwaitingOn }
+    fn encoded_len(m: Self) -> u64 { restate.pb.AwaitingOnMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.AwaitingOnMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.AwaitingOnMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.ProposeRunCompletionAckMessage {
+    fn message_type() -> MessageType { .ProposeRunCompletionAck }
+    fn encoded_len(m: Self) -> u64 { restate.pb.ProposeRunCompletionAckMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.ProposeRunCompletionAckMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.ProposeRunCompletionAckMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetStateEphemeralCommandMessage {
+    fn message_type() -> MessageType { .GetStateEphemeralCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetStateEphemeralCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetStateEphemeralCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetStateEphemeralCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetStateEphemeralNotificationMessage {
+    fn message_type() -> MessageType { .GetStateEphemeralNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetStateEphemeralNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetStateEphemeralNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetStateEphemeralNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.InputCommandMessage {
+    fn message_type() -> MessageType { .InputCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.InputCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.InputCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.InputCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.OutputCommandMessage {
+    fn message_type() -> MessageType { .OutputCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.OutputCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.OutputCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.OutputCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetLazyStateCommandMessage {
+    fn message_type() -> MessageType { .GetLazyStateCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetLazyStateCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetLazyStateCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetLazyStateCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.SetStateCommandMessage {
+    fn message_type() -> MessageType { .SetStateCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.SetStateCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.SetStateCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.SetStateCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.ClearStateCommandMessage {
+    fn message_type() -> MessageType { .ClearStateCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.ClearStateCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.ClearStateCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.ClearStateCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.ClearAllStateCommandMessage {
+    fn message_type() -> MessageType { .ClearAllStateCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.ClearAllStateCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.ClearAllStateCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.ClearAllStateCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetLazyStateKeysCommandMessage {
+    fn message_type() -> MessageType { .GetLazyStateKeysCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetLazyStateKeysCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetLazyStateKeysCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetLazyStateKeysCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetEagerStateCommandMessage {
+    fn message_type() -> MessageType { .GetEagerStateCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetEagerStateCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetEagerStateCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetEagerStateCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetEagerStateKeysCommandMessage {
+    fn message_type() -> MessageType { .GetEagerStateKeysCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetEagerStateKeysCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetEagerStateKeysCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetEagerStateKeysCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetPromiseCommandMessage {
+    fn message_type() -> MessageType { .GetPromiseCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetPromiseCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetPromiseCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetPromiseCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.PeekPromiseCommandMessage {
+    fn message_type() -> MessageType { .PeekPromiseCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.PeekPromiseCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.PeekPromiseCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.PeekPromiseCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.CompletePromiseCommandMessage {
+    fn message_type() -> MessageType { .CompletePromiseCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.CompletePromiseCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.CompletePromiseCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.CompletePromiseCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.SleepCommandMessage {
+    fn message_type() -> MessageType { .SleepCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.SleepCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.SleepCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.SleepCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.CallCommandMessage {
+    fn message_type() -> MessageType { .CallCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.CallCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.CallCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.CallCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.OneWayCallCommandMessage {
+    fn message_type() -> MessageType { .OneWayCallCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.OneWayCallCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.OneWayCallCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.OneWayCallCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.SendSignalCommandMessage {
+    fn message_type() -> MessageType { .SendSignalCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.SendSignalCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.SendSignalCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.SendSignalCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.RunCommandMessage {
+    fn message_type() -> MessageType { .RunCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.RunCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.RunCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.RunCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.AttachInvocationCommandMessage {
+    fn message_type() -> MessageType { .AttachInvocationCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.AttachInvocationCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.AttachInvocationCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.AttachInvocationCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetInvocationOutputCommandMessage {
+    fn message_type() -> MessageType { .GetInvocationOutputCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetInvocationOutputCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetInvocationOutputCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetInvocationOutputCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.CompleteAwakeableCommandMessage {
+    fn message_type() -> MessageType { .CompleteAwakeableCommand }
+    fn encoded_len(m: Self) -> u64 { restate.pb.CompleteAwakeableCommandMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.CompleteAwakeableCommandMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.CompleteAwakeableCommandMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetLazyStateCompletionNotificationMessage {
+    fn message_type() -> MessageType { .GetLazyStateCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetLazyStateCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetLazyStateCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetLazyStateCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetLazyStateKeysCompletionNotificationMessage {
+    fn message_type() -> MessageType { .GetLazyStateKeysCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetLazyStateKeysCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetLazyStateKeysCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetLazyStateKeysCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetPromiseCompletionNotificationMessage {
+    fn message_type() -> MessageType { .GetPromiseCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetPromiseCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetPromiseCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetPromiseCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.PeekPromiseCompletionNotificationMessage {
+    fn message_type() -> MessageType { .PeekPromiseCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.PeekPromiseCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.PeekPromiseCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.PeekPromiseCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.CompletePromiseCompletionNotificationMessage {
+    fn message_type() -> MessageType { .CompletePromiseCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.CompletePromiseCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.CompletePromiseCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.CompletePromiseCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.SleepCompletionNotificationMessage {
+    fn message_type() -> MessageType { .SleepCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.SleepCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.SleepCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.SleepCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.CallInvocationIdCompletionNotificationMessage {
+    fn message_type() -> MessageType { .CallInvocationIdCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.CallInvocationIdCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.CallInvocationIdCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.CallInvocationIdCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.CallCompletionNotificationMessage {
+    fn message_type() -> MessageType { .CallCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.CallCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.CallCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.CallCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.RunCompletionNotificationMessage {
+    fn message_type() -> MessageType { .RunCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.RunCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.RunCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.RunCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.AttachInvocationCompletionNotificationMessage {
+    fn message_type() -> MessageType { .AttachInvocationCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.AttachInvocationCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.AttachInvocationCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.AttachInvocationCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.GetInvocationOutputCompletionNotificationMessage {
+    fn message_type() -> MessageType { .GetInvocationOutputCompletionNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.GetInvocationOutputCompletionNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.GetInvocationOutputCompletionNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.GetInvocationOutputCompletionNotificationMessage.decode(payload, options)? }
+}
+
+impl Message for restate.pb.SignalNotificationMessage {
+    fn message_type() -> MessageType { .SignalNotification }
+    fn encoded_len(m: Self) -> u64 { restate.pb.SignalNotificationMessage.encoded_len(m) }
+    fn write(m: Self, mut w: proto.Writer) { restate.pb.SignalNotificationMessage.write(m, mut w) }
+    fn decode(payload: [u8], options: proto.Options) -> Self fails { proto.Error } { restate.pb.SignalNotificationMessage.decode(payload, options)? }
+}

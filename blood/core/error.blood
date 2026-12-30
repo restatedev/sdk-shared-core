@@ -1,0 +1,205 @@
+/// The errors of the VM. Inside it, everything that can go wrong is one `Fault`: a closed set, so
+/// that each has its code and its text in exactly one place. An `Error` is what leaves the VM.
+namespace restate;
+
+pub const BAD_REQUEST: u16 = 400
+pub const UNSUPPORTED_MEDIA_TYPE: u16 = 415
+pub const INTERNAL: u16 = 500
+pub const JOURNAL_MISMATCH: u16 = 570
+pub const PROTOCOL_VIOLATION: u16 = 571
+pub const AWAITING_TWO_ASYNC_RESULTS: u16 = 572
+pub const UNSUPPORTED_FEATURE: u16 = 573
+pub const CLOSED: u16 = 598
+pub const SUSPENDED: u16 = 599
+
+/// Everything the VM can fail with on its own account.
+@derive(Eq)
+pub enum Fault {
+    // The request
+    MissingContentType
+    UnknownProtocolVersion(str)
+    OtherContentType(str)
+    VersionOutOfRange(Version)
+
+    // What the runtime sent
+    UnknownMessageType(u16)
+    UndecodableMessage { ty: str, cause: proto.Error }
+    MissingField { ty: str, field: str }
+    UnexpectedInputMessage
+    UnexpectedEntryMessage
+    KnownEntriesIsZero
+    InputClosedWhileWaitingEntries
+    BadEagerStateKey { at: u64 }
+    EmptyEagerState
+    EmptyEagerStateKeys
+    EmptyEphemeralState
+    NotAnInvocationId
+    UnknownRunAck(u32)
+
+    // Replay
+    JournalExhausted { expected: MessageType }
+    CommandTypeMismatch { index: i64, recorded: MessageType, issued: MessageType }
+    CommandMismatch { index: i64, ty: MessageType, diff: str }
+    AwaitNotReplayable { awaited: Vec<str> }
+    EphemeralCommandDuringReplay
+
+    // The SDK's calls
+    UnexpectedState { state: str, event: str }
+    Closed { event: str }
+    Suspended
+    UnknownRun(u32)
+    EmptyIdempotencyKey
+    EmptyLimitKey
+    EmptyScope
+    UnsupportedFeature { feature: str, current: Version, required: Version }
+    DurationOutOfBounds { what: str }
+    EphemeralStateNeedsInput { key: str }
+    InputClosedWhileWaitingEphemeral
+}
+
+pub fn Fault.code(fault: Fault) -> u16 {
+    match fault {
+        .MissingContentType | .UnknownProtocolVersion(_) | .OtherContentType(_) | .VersionOutOfRange(_) => UNSUPPORTED_MEDIA_TYPE,
+        .UnexpectedInputMessage | .UnexpectedEntryMessage | .InputClosedWhileWaitingEntries
+            | .EmptyEagerState | .EmptyEagerStateKeys | .EmptyEphemeralState | .NotAnInvocationId
+            | .UnknownRunAck(_) | .JournalExhausted { .. } | .UnexpectedState { .. } => PROTOCOL_VIOLATION,
+        .CommandTypeMismatch { .. } | .CommandMismatch { .. } | .AwaitNotReplayable { .. }
+            | .EphemeralCommandDuringReplay => JOURNAL_MISMATCH,
+        .Closed { .. } => CLOSED,
+        .Suspended => SUSPENDED,
+        .UnsupportedFeature { .. } => UNSUPPORTED_FEATURE,
+        .UnknownMessageType(_) | .UndecodableMessage { .. } | .MissingField { .. } | .KnownEntriesIsZero
+            | .BadEagerStateKey { .. } | .UnknownRun(_) | .EmptyIdempotencyKey | .EmptyLimitKey | .EmptyScope
+            | .DurationOutOfBounds { .. } | .EphemeralStateNeedsInput { .. }
+            | .InputClosedWhileWaitingEphemeral => INTERNAL,
+    }
+}
+
+priv const MISMATCH_INTRO: str = "Found a mismatch between the code paths taken during the previous execution and the paths taken during this execution."
+
+impl std.Show for Fault {
+    fn show(fault: Self, mut out: str) {
+        match fault {
+            .MissingContentType => out.push("Missing content type when invoking the service deployment"),
+            .UnknownProtocolVersion(found) => out.push("unsupported protocol version '$found'"),
+            .OtherContentType(found) => out.push("unrecognized content-type '$found', this is not a restate protocol content type. Make sure you're invoking the service though restate-server, rather than directly."),
+            .VersionOutOfRange(version) => out.push("Unsupported protocol version ${version.label()}, not within [${MIN_VERSION.label()} to ${MAX_VERSION.label()}]. You might need to rediscover the service, check https://docs.restate.dev/references/errors/#RT0015"),
+            .UnknownMessageType(id) => {
+                let digits = std.text.fmt_hex_u64(id.to_u64(), 1)
+                out.push("unknown protocol.message code 0x$digits")
+            },
+            .UndecodableMessage { ty, cause } => out.push("cannot decode protocol message type $ty. Reason: $cause"),
+            .MissingField { ty, field } => out.push("expected message type $ty to have field $field"),
+            .UnexpectedInputMessage => out.push("Expected incoming message to be an entry"),
+            .UnexpectedEntryMessage => out.push("Expected entry messages only when waiting replay entries"),
+            .KnownEntriesIsZero => out.push("Known entries is zero, expected >= 1"),
+            .InputClosedWhileWaitingEntries => out.push("The input was closed while still waiting to receive all journal to replay"),
+            .BadEagerStateKey { at } => out.push("Cannot convert a eager state key into UTF-8 String: invalid at byte $at"),
+            .EmptyEagerState => out.push("Unexpected empty value variant for get eager state."),
+            .EmptyEagerStateKeys => out.push("Unexpected empty value variant for state keys."),
+            .EmptyEphemeralState => out.push("Unexpected empty result variant for get state ephemeral notification."),
+            .NotAnInvocationId => out.push("Expected the result of a call's invocation id to be an invocation id."),
+            .UnknownRunAck(id) => out.push("Received a run completion ack for completion id $id, but the related run was not proposed during this attempt."),
+            .JournalExhausted { expected } => out.push("The execution replay ended unexpectedly. Expecting to read '$expected' from the recorded journal, but the buffered messages were already drained."),
+            .CommandTypeMismatch { index, recorded, issued } => out.push("$MISMATCH_INTRO
+This typically happens when some parts of the code are non-deterministic.
+ - The previous execution ran and recorded the following: '$recorded' (index '$index')
+ - The current execution attempts to perform the following: '$issued'"),
+            .CommandMismatch { index, ty, diff } => out.push("$MISMATCH_INTRO
+This typically happens when some parts of the code are non-deterministic.
+- The mismatch happened while executing '$ty' (index '$index')
+- Difference:$diff"),
+            .AwaitNotReplayable { awaited } => {
+                out.push("$MISMATCH_INTRO
+'await' could not be replayed. This usually means the code was mutated adding an 'await' without registering a new service revision.
+Notifications awaited on this await point:")
+                for one in awaited { out.push("\n - $one") }
+            },
+            .EphemeralCommandDuringReplay => out.push("Cannot execute ephemeral commands (e.g. get state without recording it in the journal) during replay, as their result might differ from the original execution. Ephemeral commands can be used only while processing new journal entries, e.g. within a ctx.run closure. This usually means the code uses them outside a ctx.run closure, or the code was changed."),
+            .UnexpectedState { state, event } => out.push("Unexpected state '\"$state\"' when invoking '\"$event\"'"),
+            .Closed { event } => out.push("State machine was closed when invoking '$event'"),
+            .Suspended => out.push("Suspended invocation"),
+            .UnknownRun(handle) => out.push("There is no run waiting for a result with handle $handle: each run takes exactly one."),
+            .EmptyIdempotencyKey => out.push("Trying to execute an idempotent request with an empty idempotency key. The idempotency key must be non-empty."),
+            .EmptyLimitKey => out.push("Trying to execute a request with an empty limit key. The limit key must be non-empty."),
+            .EmptyScope => out.push("Trying to execute a request with an empty scope. The scope must be non-empty."),
+            .UnsupportedFeature { feature, current, required } => out.push("Feature '$feature' is not supported by the negotiated protocol version '$current', the minimum required version is '$required'"),
+            .DurationOutOfBounds { what } => out.push("The provided duration for '$what' is out of bounds: TryFromIntError(())"),
+            .EphemeralStateNeedsInput { key } => out.push("Cannot get state '$key' without recording it in the journal: the input stream is closed, thus Restate cannot answer the request. Getting state without recording it in the journal requires a bidirectional stream between Restate and the service (not available in request/response mode, e.g. AWS Lambda), unless the state value is available in the eager state sent by Restate."),
+            .InputClosedWhileWaitingEphemeral => out.push("The input stream was closed while waiting for the result of a get state not recorded in the journal. Getting state without recording it in the journal requires a bidirectional stream between Restate and the service (not available in request/response mode, e.g. AWS Lambda), unless the state value is available in the eager state sent by Restate."),
+        }
+    }
+}
+
+/// What the runtime does with the invocation after an `Error`.
+@derive(Copy, Eq, Show)
+pub enum ErrorBehavior {
+    /// Retry it, as its retry policy says.
+    Retry
+    /// Pause it, until the user resumes it. Since V7.
+    Pause
+    /// Fail it terminally. Since V7.
+    Fail
+}
+
+/// A key and value attached to a failure. Since V6.
+@derive(Eq, Show)
+pub struct Metadata {
+    pub key: str,
+    pub value: str,
+}
+
+/// A command of the journal, as an error names it.
+@derive(Eq)
+pub struct CommandMetadata {
+    pub index: u32,
+    pub ty: MessageType,
+    pub name: Option<str> = .None,
+}
+
+impl std.Show for CommandMetadata {
+    fn show(command: Self, mut out: str) {
+        match command.name {
+            .Some(name) => out.push("${command.ty} [$name]"),
+            .None => out.push("${command.ty} [${command.index}]"),
+        }
+    }
+}
+
+/// An error of the VM, or one the SDK reports to it.
+@derive(Eq)
+pub struct Error {
+    pub code: u16,
+    pub message: str,
+    pub stacktrace: str = "",
+    pub related_command: Option<CommandMetadata> = .None,
+    /// Overrides when the runtime retries.
+    pub next_retry_delay: Option<Duration> = .None,
+    /// Anything but `.Retry` requires V7.
+    pub behavior: ErrorBehavior = .Retry,
+    /// Copied into the terminal failure when a run's retry policy gives up. Since V6.
+    pub metadata: Vec<Metadata> = [],
+    /// Whether user code passed an action a value the runtime would refuse (the actions of the
+    /// explicit recovery VM only). Nothing was sent and the attempt goes on: only that action
+    /// fails, with an error user code can catch.
+    pub invalid_input: bool = false,
+}
+
+pub fn Error.new(code: u16, move message: str) -> Error { Error { code, message } }
+
+pub fn Error.from_fault(fault: Fault) -> Error { Error { code: fault.code(), message: "$fault" } }
+
+/// The same error, about `command`.
+pub fn Error.about(move error: Error, move command: CommandMetadata) -> Error {
+    Error { related_command: .Some(command), ..error }
+}
+
+pub fn Error.is_suspended(error: Error) -> bool { error.code == SUSPENDED }
+
+impl std.Show for Error {
+    fn show(error: Self, mut out: str) {
+        out.push("(${error.code}) ${error.message}")
+        if !error.stacktrace.is_empty() { out.push("\nStacktrace: ${error.stacktrace}") }
+        if error.related_command is .Some(command) { out.push("\nRelated command: $command") }
+    }
+}

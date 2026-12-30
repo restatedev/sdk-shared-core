@@ -1,0 +1,54 @@
+/// The effect of writing to the runtime. The VM does no IO and keeps no output of its own: what
+/// it has to say goes through `Wire`, and the SDK provides the layer that takes it.
+///
+/// The effect is also a proof. Only code with `needs { restate.Wire }` can write, and nothing that
+/// replays the journal or reads the input declares it: that replaying writes nothing is checked by
+/// the compiler, not by a test.
+namespace restate;
+
+pub service Wire {
+    /// Writes one whole frame.
+    fn send(frame: [u8]);
+    /// Ends the output. The VM sends nothing after it.
+    fn finish();
+}
+
+/// The other end of `Wire.Buffer`.
+pub service Wire.Reader {
+    /// The bytes written since the last take.
+    fn take() -> Vec<u8>;
+    /// Whether the output ended.
+    fn is_finished() -> bool;
+}
+
+priv struct Outbox {
+    priv bytes: Vec<u8> = [],
+    priv finished: bool = false,
+}
+
+priv fn empty_outbox() -> Outbox { Outbox {} }
+
+priv fn outbox_send(outbox: Shared<Mutex<Outbox>>, frame: [u8]) {
+    Shared.with_mutex<Outbox, ()>(outbox, { mut o: Outbox => if !o.finished { o.bytes.push_bytes(frame) } })
+}
+
+priv fn outbox_finish(outbox: Shared<Mutex<Outbox>>) {
+    Shared.with_mutex<Outbox, ()>(outbox, { mut o: Outbox => o.finished = true })
+}
+
+priv fn outbox_take(outbox: Shared<Mutex<Outbox>>) -> Vec<u8> {
+    Shared.with_mutex<Outbox, Vec<u8>>(outbox, { mut o: Outbox => std.mem.take(mut o.bytes) })
+}
+
+priv fn outbox_is_finished(outbox: Shared<Mutex<Outbox>>) -> bool {
+    Shared.with_mutex<Outbox, bool>(outbox, { mut o: Outbox => o.finished })
+}
+
+/// Keeps the output in memory, for the SDK to take and send at its own pace.
+pub layer Wire.Buffer: Wire, Wire.Reader {
+    let outbox: Shared<Mutex<Outbox>> = std.sync.Shared.new_mutex<Outbox>(empty_outbox())
+    fn send(frame: [u8]) { outbox_send(outbox, frame) }
+    fn finish() { outbox_finish(outbox) }
+    fn take() -> Vec<u8> { outbox_take(outbox) }
+    fn is_finished() -> bool { outbox_is_finished(outbox) }
+}

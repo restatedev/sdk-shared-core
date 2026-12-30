@@ -1,0 +1,170 @@
+/// The results the runtime delivered, and the handles through which the SDK asks for them.
+namespace restate;
+
+pub struct AsyncResults {
+    /// Deliveries not looked at yet, in the order of the journal.
+    priv queued: std.VecDeque<Notification>,
+    /// Deliveries ready to be taken, in order. A queue is never empty: it goes with its last one.
+    priv ready: Map<NotificationId, Vec<Value>>,
+    priv delivery: SignalDelivery = .Queued,
+    /// The results of runs proposed during this attempt and not acked yet. Since V7.
+    priv unacked_runs: Map<u32, Value>,
+    priv ids: Map<NotificationHandle, NotificationId>,
+    /// The first ones are reserved for signals built into the protocol.
+    priv next_handle: u32 = 17,
+}
+
+pub fn AsyncResults.new(delivery: SignalDelivery) -> AsyncResults {
+    let results = AsyncResults { queued: std.VecDeque.new(), ready: Map.new(), unacked_runs: Map.new(), ids: Map.new(), delivery }
+    results.ids.insert(CANCEL_HANDLE, .Signal(CANCEL_SIGNAL))
+    results
+}
+
+pub fn AsyncResults.enqueue(mut results: AsyncResults, move notification: Notification) {
+    results.queued.push_back(notification)
+}
+
+/// Keeps the result of a run until the runtime acks that it is stored.
+pub fn AsyncResults.hold_until_acked(mut results: AsyncResults, completion_id: u32, move result: Value) {
+    results.unacked_runs.insert(completion_id, result)
+}
+
+/// Delivers the result held for `completion_id`.
+pub fn AsyncResults.ack(mut results: AsyncResults, completion_id: u32) fails { Fault } {
+    let .Some(result) = results.unacked_runs.remove(completion_id) else { fail .UnknownRunAck(completion_id) }
+    results.enqueue(Notification { id: .Completion(completion_id), result })
+}
+
+/// Makes a result ready to be taken.
+pub fn AsyncResults.deliver(mut results: AsyncResults, move notification: Notification) {
+    let Notification { id, result } = move notification
+    // A completion is delivered once, only signals can have more deliveries waiting.
+    if results.delivery == .Queued && id.is_signal() && results.ready.remove(id) is .Some(waiting) {
+        let all: Vec<Value> = waiting.clone()
+        all.push(result)
+        results.ready.insert(id, all)
+        return
+    }
+    results.ready.insert(id, [result])
+}
+
+pub fn AsyncResults.new_handle(mut results: AsyncResults, move id: NotificationId) -> NotificationHandle
+    ensures { handle => handle.raw >= 17 }
+{
+    let handle = NotificationHandle { raw: results.next_handle }
+    results.next_handle += 1
+    results.ids.insert(handle, id)
+    handle
+}
+
+pub fn AsyncResults.id_of(results: AsyncResults, handle: NotificationHandle) -> Option<NotificationId> {
+    results.ids.get_cloned(handle)
+}
+
+pub fn AsyncResults.is_ready(results: AsyncResults, handle: NotificationHandle) -> bool {
+    results.ids.get_view(handle) is .Some(id) && results.ready.contains(id)
+}
+
+/// Whether the journal known so far holds a result for `id`, ready or not. How much of it is known
+/// isn't deterministic.
+pub fn AsyncResults.is_known(results: AsyncResults, id: NotificationId) -> bool {
+    if results.ready.contains(id) { return true }
+    for i in 0..results.queued.len() {
+        if results.queued.get(i) is .Some(notification) && notification.id == id { return true }
+    }
+    false
+}
+
+/// The next delivery for the handle, without consuming it.
+pub fn AsyncResults.peek(results: AsyncResults, handle: NotificationHandle) -> Option<Value> {
+    let .Some(id) = results.ids.get_view(handle) else { return .None }
+    let .Some(deliveries) = results.ready.get_view(id) else { return .None }
+    deliveries.get_cloned(0)
+}
+
+/// The next delivery for the handle. A handle gives one result, except the cancel signal's.
+pub fn AsyncResults.take(mut results: AsyncResults, handle: NotificationHandle) -> Option<Value> {
+    let .Some(id) = results.ids.get_cloned(handle) else { return .None }
+    let .Some(deliveries) = results.ready.remove(id) else { return .None }
+    let rest: Vec<Value> = deliveries
+    let taken: Option<Value> = rest.try_remove(0)
+    if !rest.is_empty() { results.ready.insert(id, rest) }
+    if handle != CANCEL_HANDLE { let _ = results.ids.remove(handle) }
+    taken
+}
+
+impl Outcomes for AsyncResults {
+    fn now(known: Self, handle: NotificationHandle) -> Outcome {
+        let .Some(id) = known.ids.get_view(handle) else { return .Pending }
+        let .Some(deliveries) = known.ready.get_view(id) else { return .Pending }
+        if deliveries[0].is_failure() { .Failed } else { .Succeeded }
+    }
+    fn after_acks(known: Self, handle: NotificationHandle) -> Outcome {
+        let .Some(.Completion(id)) = known.ids.get_view(handle) else { return .Pending }
+        let .Some(result) = known.unacked_runs.get_view(id) else { return .Pending }
+        if result.is_failure() { .Failed } else { .Succeeded }
+    }
+}
+
+/// What remains of an awaited future that can't complete with the results there are.
+@derive(Eq)
+pub struct PendingFuture {
+    pub future: UnresolvedFuture,
+    /// Whether acks of proposed runs alone would complete it. Not deterministic, see
+    /// `Outcomes.after_acks`.
+    pub completed_by_acks: bool,
+}
+
+/// Looks at one queued delivery after the other until the future gives the SDK something to do
+/// (`.None`), or there are no more.
+pub fn AsyncResults.advance(mut results: AsyncResults, move future: UnresolvedFuture) -> Option<PendingFuture> {
+    let current: UnresolvedFuture = future
+    loop {
+        match move current.resolve(results) {
+            .Completed(_) | .Interrupted => return .None,
+            .Waiting { remaining, after_acks } => {
+                current = remaining
+                let .Some(next) = results.queued.pop_front() else {
+                    return .Some(PendingFuture { future: current, completed_by_acks: after_acks.is_completed() })
+                }
+                results.deliver(next)
+            },
+        }
+    }
+}
+
+/// The future as the runtime is told about it, with ids in place of handles.
+pub fn AsyncResults.to_message(results: AsyncResults, future: UnresolvedFuture) -> restate.pb.Future {
+    let message = restate.pb.Future {}
+    match future {
+        .Single(handle) => {
+            message.combinator_type = .FirstCompleted
+            results.push_awaited(handle, mut message)
+        },
+        .Combined { combinator, children } => {
+            message.combinator_type = match combinator {
+                .FirstCompleted => .FirstCompleted,
+                .AllCompleted => .AllCompleted,
+                .FirstSucceededOrAllFailed => .FirstSucceededOrAllFailed,
+                .AllSucceededOrFirstFailed => .AllSucceededOrFirstFailed,
+                .Unknown => .Unspecified,
+            }
+            for child in children {
+                match child {
+                    .Single(handle) => results.push_awaited(handle, mut message),
+                    .Combined { .. } => message.nested_futures.push(results.to_message(child)),
+                }
+            }
+        },
+    }
+    message
+}
+
+priv fn AsyncResults.push_awaited(results: AsyncResults, handle: NotificationHandle, mut message: restate.pb.Future) {
+    match results.ids.get_view(handle) {
+        .Some(.Completion(id)) => message.waiting_completions.push(id),
+        .Some(.Signal(id)) => message.waiting_signals.push(id),
+        .Some(.NamedSignal(name)) => message.waiting_named_signals.push(name.clone()),
+        .None => {},
+    }
+}

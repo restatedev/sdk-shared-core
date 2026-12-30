@@ -6,4 +6,7 @@ Package {
     deps: [
         Dep { name: "proto", source: .Blood, caps: [] }
     ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
 }

@@ -1,0 +1,260 @@
+/// The message types of the invocation protocol, and the 8-byte header before every message.
+namespace restate;
+
+priv const COMMAND_IDS_FROM: u16 = 0x0400
+priv const NOTIFICATION_IDS_FROM: u16 = 0x8000
+priv const CUSTOM_IDS_FROM: u16 = 0xFC00
+priv const REQUESTED_ACK_FLAG: u16 = 0x8000
+
+/// A type of message, by the id the header carries.
+@derive(Copy, Eq)
+pub enum MessageType {
+    Start
+    Suspension
+    Error
+    End
+    CommandAck
+    ProposeRunCompletion
+    AwaitingOn
+    ProposeRunCompletionAck
+    GetStateEphemeralCommand
+    GetStateEphemeralNotification
+    InputCommand
+    OutputCommand
+    GetLazyStateCommand
+    GetLazyStateCompletionNotification
+    SetStateCommand
+    ClearStateCommand
+    ClearAllStateCommand
+    GetLazyStateKeysCommand
+    GetLazyStateKeysCompletionNotification
+    GetEagerStateCommand
+    GetEagerStateKeysCommand
+    GetPromiseCommand
+    GetPromiseCompletionNotification
+    PeekPromiseCommand
+    PeekPromiseCompletionNotification
+    CompletePromiseCommand
+    CompletePromiseCompletionNotification
+    SleepCommand
+    SleepCompletionNotification
+    CallCommand
+    CallInvocationIdCompletionNotification
+    CallCompletionNotification
+    OneWayCallCommand
+    SendSignalCommand
+    RunCommand
+    RunCompletionNotification
+    AttachInvocationCommand
+    AttachInvocationCompletionNotification
+    GetInvocationOutputCommand
+    GetInvocationOutputCompletionNotification
+    CompleteAwakeableCommand
+    SignalNotification
+    /// A type this version of the protocol doesn't name.
+    CustomEntry(u16)
+}
+
+pub fn MessageType.id(ty: MessageType) -> u16 {
+    match ty {
+        .Start => 0x0000,
+        .Suspension => 0x0001,
+        .Error => 0x0002,
+        .End => 0x0003,
+        .CommandAck => 0x0004,
+        .ProposeRunCompletion => 0x0005,
+        .AwaitingOn => 0x0006,
+        .ProposeRunCompletionAck => 0x0007,
+        .GetStateEphemeralCommand => 0x0200,
+        .GetStateEphemeralNotification => 0x0300,
+        .InputCommand => 0x0400,
+        .OutputCommand => 0x0401,
+        .GetLazyStateCommand => 0x0402,
+        .GetLazyStateCompletionNotification => 0x8002,
+        .SetStateCommand => 0x0403,
+        .ClearStateCommand => 0x0404,
+        .ClearAllStateCommand => 0x0405,
+        .GetLazyStateKeysCommand => 0x0406,
+        .GetLazyStateKeysCompletionNotification => 0x8006,
+        .GetEagerStateCommand => 0x0407,
+        .GetEagerStateKeysCommand => 0x0408,
+        .GetPromiseCommand => 0x0409,
+        .GetPromiseCompletionNotification => 0x8009,
+        .PeekPromiseCommand => 0x040A,
+        .PeekPromiseCompletionNotification => 0x800A,
+        .CompletePromiseCommand => 0x040B,
+        .CompletePromiseCompletionNotification => 0x800B,
+        .SleepCommand => 0x040C,
+        .SleepCompletionNotification => 0x800C,
+        .CallCommand => 0x040D,
+        .CallInvocationIdCompletionNotification => 0x800E,
+        .CallCompletionNotification => 0x800D,
+        .OneWayCallCommand => 0x040E,
+        .SendSignalCommand => 0x0410,
+        .RunCommand => 0x0411,
+        .RunCompletionNotification => 0x8011,
+        .AttachInvocationCommand => 0x0412,
+        .AttachInvocationCompletionNotification => 0x8012,
+        .GetInvocationOutputCommand => 0x0413,
+        .GetInvocationOutputCompletionNotification => 0x8013,
+        .CompleteAwakeableCommand => 0x0414,
+        .SignalNotification => 0xFBFF,
+        .CustomEntry(id) => id,
+    }
+}
+
+/// How a protocol's message types are read from a header's id. The framing is the same in the
+/// invocation and in the explicit recovery protocol; their types are not.
+pub trait MessageRegistry {
+    fn from_id(id: u16) -> Self fails { Fault };
+}
+
+impl MessageRegistry for MessageType {
+    fn from_id(id: u16) -> Self fails { Fault } {
+        match id {
+            0x0000 => .Start,
+            0x0001 => .Suspension,
+            0x0002 => .Error,
+            0x0003 => .End,
+            0x0004 => .CommandAck,
+            0x0005 => .ProposeRunCompletion,
+            0x0006 => .AwaitingOn,
+            0x0007 => .ProposeRunCompletionAck,
+            0x0200 => .GetStateEphemeralCommand,
+            0x0300 => .GetStateEphemeralNotification,
+            0x0400 => .InputCommand,
+            0x0401 => .OutputCommand,
+            0x0402 => .GetLazyStateCommand,
+            0x8002 => .GetLazyStateCompletionNotification,
+            0x0403 => .SetStateCommand,
+            0x0404 => .ClearStateCommand,
+            0x0405 => .ClearAllStateCommand,
+            0x0406 => .GetLazyStateKeysCommand,
+            0x8006 => .GetLazyStateKeysCompletionNotification,
+            0x0407 => .GetEagerStateCommand,
+            0x0408 => .GetEagerStateKeysCommand,
+            0x0409 => .GetPromiseCommand,
+            0x8009 => .GetPromiseCompletionNotification,
+            0x040A => .PeekPromiseCommand,
+            0x800A => .PeekPromiseCompletionNotification,
+            0x040B => .CompletePromiseCommand,
+            0x800B => .CompletePromiseCompletionNotification,
+            0x040C => .SleepCommand,
+            0x800C => .SleepCompletionNotification,
+            0x040D => .CallCommand,
+            0x800E => .CallInvocationIdCompletionNotification,
+            0x800D => .CallCompletionNotification,
+            0x040E => .OneWayCallCommand,
+            0x0410 => .SendSignalCommand,
+            0x0411 => .RunCommand,
+            0x8011 => .RunCompletionNotification,
+            0x0412 => .AttachInvocationCommand,
+            0x8012 => .AttachInvocationCompletionNotification,
+            0x0413 => .GetInvocationOutputCommand,
+            0x8013 => .GetInvocationOutputCompletionNotification,
+            0x0414 => .CompleteAwakeableCommand,
+            0xFBFF => .SignalNotification,
+            other => if (other & CUSTOM_IDS_FROM) != 0 { .CustomEntry(other) } else { fail Fault.UnknownMessageType(other) },
+        }
+    }
+}
+
+/// The type's own name, for error texts.
+pub fn MessageType.label(ty: MessageType) -> str {
+    match ty {
+        .Start => "Start",
+        .Suspension => "Suspension",
+        .Error => "Error",
+        .End => "End",
+        .CommandAck => "CommandAck",
+        .ProposeRunCompletion => "ProposeRunCompletion",
+        .AwaitingOn => "AwaitingOn",
+        .ProposeRunCompletionAck => "ProposeRunCompletionAck",
+        .GetStateEphemeralCommand => "GetStateEphemeralCommand",
+        .GetStateEphemeralNotification => "GetStateEphemeralNotification",
+        .InputCommand => "InputCommand",
+        .OutputCommand => "OutputCommand",
+        .GetLazyStateCommand => "GetLazyStateCommand",
+        .GetLazyStateCompletionNotification => "GetLazyStateCompletionNotification",
+        .SetStateCommand => "SetStateCommand",
+        .ClearStateCommand => "ClearStateCommand",
+        .ClearAllStateCommand => "ClearAllStateCommand",
+        .GetLazyStateKeysCommand => "GetLazyStateKeysCommand",
+        .GetLazyStateKeysCompletionNotification => "GetLazyStateKeysCompletionNotification",
+        .GetEagerStateCommand => "GetEagerStateCommand",
+        .GetEagerStateKeysCommand => "GetEagerStateKeysCommand",
+        .GetPromiseCommand => "GetPromiseCommand",
+        .GetPromiseCompletionNotification => "GetPromiseCompletionNotification",
+        .PeekPromiseCommand => "PeekPromiseCommand",
+        .PeekPromiseCompletionNotification => "PeekPromiseCompletionNotification",
+        .CompletePromiseCommand => "CompletePromiseCommand",
+        .CompletePromiseCompletionNotification => "CompletePromiseCompletionNotification",
+        .SleepCommand => "SleepCommand",
+        .SleepCompletionNotification => "SleepCompletionNotification",
+        .CallCommand => "CallCommand",
+        .CallInvocationIdCompletionNotification => "CallInvocationIdCompletionNotification",
+        .CallCompletionNotification => "CallCompletionNotification",
+        .OneWayCallCommand => "OneWayCallCommand",
+        .SendSignalCommand => "SendSignalCommand",
+        .RunCommand => "RunCommand",
+        .RunCompletionNotification => "RunCompletionNotification",
+        .AttachInvocationCommand => "AttachInvocationCommand",
+        .AttachInvocationCompletionNotification => "AttachInvocationCompletionNotification",
+        .GetInvocationOutputCommand => "GetInvocationOutputCommand",
+        .GetInvocationOutputCompletionNotification => "GetInvocationOutputCompletionNotification",
+        .CompleteAwakeableCommand => "CompleteAwakeableCommand",
+        .SignalNotification => "SignalNotification",
+        .CustomEntry(id) => "CustomEntry($id)",
+    }
+}
+
+/// Whether messages of this type are commands of the journal.
+pub fn MessageType.is_command(ty: MessageType) -> bool {
+    let id = ty.id()
+    COMMAND_IDS_FROM <= id && id < NOTIFICATION_IDS_FROM
+}
+
+/// Whether messages of this type are notifications of the journal.
+pub fn MessageType.is_notification(ty: MessageType) -> bool {
+    let id = ty.id()
+    NOTIFICATION_IDS_FROM <= id && id < CUSTOM_IDS_FROM
+}
+
+/// Whether the header of this type carries the `requires_ack` flag: every command, which the
+/// runtime then acks once stored, and the run completion proposal.
+pub fn MessageType.allows_ack(ty: MessageType) -> bool {
+    ty.is_command() || ty is .ProposeRunCompletion
+}
+
+/// A command is shown the way users know it ("get state"), any other type by its name.
+impl std.Show for MessageType {
+    fn show(ty: Self, mut out: str) {
+        match ty.command() {
+            .Some(command) => std.Show.show(command, mut out),
+            .None => out.push(ty.label()),
+        }
+    }
+}
+
+/// The 8 bytes before every message: 16 bits of type, 16 of flags, 32 of payload length.
+@derive(Copy, Eq)
+pub struct MessageHeader<T> {
+    pub ty: T,
+    pub flags: u16 = 0,
+    pub length: u32 = 0,
+}
+
+/// The header in its wire form, to be written big-endian. `MessageHeader.unpack` reads it back.
+pub fn pack_header(type_id: u16, flags: u16, length: u32) -> u64 {
+    (type_id.to_u64() << 48) | (flags.to_u64() << 32) | length.to_u64()
+}
+
+pub fn MessageHeader.unpack<T: MessageRegistry>(wire: u64) -> MessageHeader<T> fails { Fault } {
+    let ty: T = MessageRegistry.from_id((wire >> 48).to_u16())?
+    MessageHeader { ty, flags: (wire >> 32).to_u16(), length: wire.to_u32() }
+}
+
+/// Whether the sender asks for an ack; `.None` for a type that doesn't carry the flag.
+pub fn MessageHeader.requested_ack(header: MessageHeader<MessageType>) -> Option<bool> {
+    if header.ty.allows_ack() { .Some((header.flags & REQUESTED_ACK_FLAG) != 0) } else { .None }
+}

@@ -1,0 +1,252 @@
+/// Issuing commands. In each function the replaying branch hands over to `vm/replay.blood`, which
+/// can't write, and the processing branch writes.
+namespace restate;
+
+/// Issues a command: replay compares it with the journal, processing sends it. An error is about
+/// this command.
+priv fn issue<M: Message + Command>(mut cx: Context, move phase: Phase, command: M, options: PayloadOptions) -> Phase needs { Wire } fails { Error } {
+    cx.journal.advance(type_of(command), Command.name(command))
+    match move phase {
+        .Replaying(replay) => {
+            let _ = replay_command(mut replay, cx, command, ignores_payload(cx, options)) catch {
+                fault => fail Error.from_fault(fault).about(cx.journal.last_command()),
+            }
+            settle(move replay)
+        },
+        .Processing(live) => {
+            live.on_first_entry = false
+            Wire.send(frame(command).view_of())
+            .Processing(live)
+        },
+        other => {
+            let ty: MessageType = type_of(command)
+            fail Error.from_fault(other.unexpected("$ty")).about(cx.journal.last_command())
+        },
+    }
+}
+
+/// Issues a command without a result.
+priv fn issue_only<M: Message + Command>(mut cx: Context, move phase: Phase, command: M, options: PayloadOptions) -> (Phase, ()) needs { Wire } fails { Error } {
+    (issue(mut cx, move phase, command, options)?, ())
+}
+
+/// Issues a command whose result arrives as the completion with this id.
+priv fn issue_completable<M: Message + Command>(mut cx: Context, move phase: Phase, command: M, completion: u32, options: PayloadOptions) -> (Phase, NotificationHandle) needs { Wire } fails { Error } {
+    let next: Phase = issue(mut cx, move phase, command, options)?
+    with_handle(move next, .Completion(completion), "result") catch { fault => fail Error.from_fault(fault) }
+}
+
+/// The handle under which the handler finds the result `id`.
+priv fn with_handle(move phase: Phase, move id: NotificationId, move event: str) -> (Phase, NotificationHandle) fails { Fault } {
+    match move phase {
+        .Replaying(replay) => {
+            let handle: NotificationHandle = replay.results.new_handle(id)
+            (.Replaying(replay), handle)
+        },
+        .Processing(live) => {
+            let handle: NotificationHandle = live.results.new_handle(id)
+            (.Processing(live), handle)
+        },
+        other => fail other.unexpected(event),
+    }
+}
+
+/// Keeps what the attempt knows of the state in step with what the handler does to it.
+priv fn with_state(move phase: Phase, change: (mut EagerState) -> ()) -> Phase {
+    match move phase {
+        .Replaying(replay) => { change(mut replay.state); .Replaying(replay) },
+        .Processing(live) => { change(mut live.state); .Processing(live) },
+        other => other,
+    }
+}
+
+/// The error of an operation asked for in a phase that hasn't it, before it became a command.
+priv fn refuse(cx: Context, phase: Phase, ty: CommandType) -> Error {
+    Error.from_fault(phase.unexpected("$ty")).about(cx.journal.resolve(.Next { ty }))
+}
+
+priv fn state_get(mut cx: Context, move phase: Phase, key: str, name: str, options: PayloadOptions) -> (Phase, NotificationHandle) needs { Wire } fails { Error } {
+    let completion: u32 = cx.journal.new_completion_id()
+    match move phase {
+        .Replaying(replay) => {
+            // Which form was recorded is known once the command is read.
+            cx.journal.advance(.GetEagerStateCommand, "")
+            let handle = replay_state_get(mut replay, mut cx, key, name, completion, options) catch {
+                fault => fail Error.from_fault(fault).about(cx.journal.last_command()),
+            }
+            (settle(move replay), handle)
+        },
+        .Processing(live) => {
+            live.on_first_entry = false
+            let handle: NotificationHandle = live.results.new_handle(.Completion(completion))
+            let known: Option<Value> = match live.state.get(key) {
+                .Unknown => .None,
+                .Empty => .Some(.Void),
+                .Value(value) => .Some(.Success(value.clone())),
+            }
+            if known is .Some(result) {
+                cx.journal.advance(.GetEagerStateCommand, name.clone())
+                Wire.send(frame(restate.pb.GetEagerStateCommandMessage {
+                    name: name.clone(),
+                    key: bytes_of(key),
+                    result: if result is .Success(content) {
+                        .Some(.Value(restate.pb.Value { content: content.clone() }))
+                    } else {
+                        .Some(.Void(restate.pb.Void {}))
+                    },
+                }).view_of())
+                live.results.deliver(Notification { id: .Completion(completion), result: result.clone() })
+            } else {
+                cx.journal.advance(.GetLazyStateCommand, name.clone())
+                Wire.send(frame(restate.pb.GetLazyStateCommandMessage {
+                    name: name.clone(), key: bytes_of(key), result_completion_id: completion,
+                }).view_of())
+            }
+            (.Processing(live), handle)
+        },
+        other => fail refuse(cx, other, .GetState),
+    }
+}
+
+priv fn state_get_keys(mut cx: Context, move phase: Phase, name: str) -> (Phase, NotificationHandle) needs { Wire } fails { Error } {
+    let completion: u32 = cx.journal.new_completion_id()
+    match move phase {
+        .Replaying(replay) => {
+            cx.journal.advance(.GetEagerStateKeysCommand, "")
+            let handle = replay_state_get_keys(mut replay, mut cx, name, completion) catch {
+                fault => fail Error.from_fault(fault).about(cx.journal.last_command()),
+            }
+            (settle(move replay), handle)
+        },
+        .Processing(live) => {
+            live.on_first_entry = false
+            let handle: NotificationHandle = live.results.new_handle(.Completion(completion))
+            if live.state.keys() is .Some(keys) {
+                cx.journal.advance(.GetEagerStateKeysCommand, name.clone())
+                Wire.send(frame(restate.pb.GetEagerStateKeysCommandMessage {
+                    name: name.clone(),
+                    value: .Some(restate.pb.StateKeys { keys: keys.map { key => bytes_of(key) } }),
+                }).view_of())
+                live.results.deliver(Notification { id: .Completion(completion), result: .StateKeys(keys.clone()) })
+            } else {
+                cx.journal.advance(.GetLazyStateKeysCommand, name.clone())
+                Wire.send(frame(restate.pb.GetLazyStateKeysCommandMessage {
+                    name: name.clone(), result_completion_id: completion,
+                }).view_of())
+            }
+            (.Processing(live), handle)
+        },
+        other => fail refuse(cx, other, .GetStateKeys),
+    }
+}
+
+/// Reads a key without recording it. Its result may differ in another attempt, so there is none
+/// while replaying.
+priv fn read_ephemeral(cx: Context, move phase: Phase, key: str) -> (Phase, EphemeralId) needs { Wire } fails { Error } {
+    match move phase {
+        .Processing(live) => {
+            let id: EphemeralId = match live.state.get(key) {
+                .Value(value) => live.ephemeral.add(.Some(.Success(value.clone()))),
+                .Empty => live.ephemeral.add(.Some(.Void)),
+                .Unknown => {
+                    if cx.input_closed { fail Error.from_fault(.EphemeralStateNeedsInput { key: key.clone() }) }
+                    let id: EphemeralId = live.ephemeral.add(.None)
+                    Wire.send(frame(restate.pb.GetStateEphemeralCommandMessage {
+                        ephemeral_completion_id: id.raw, key: bytes_of(key),
+                    }).view_of())
+                    id
+                },
+            }
+            (.Processing(live), id)
+        },
+        .Replaying(_) => fail Error.from_fault(.EphemeralCommandDuringReplay),
+        other => fail Error.from_fault(other.unexpected("SysEphemeralStateGet")),
+    }
+}
+
+/// Issues a run. Its closure must run unless the journal holds the result. Whether it does is
+/// known here: the journal arrives before the handler starts, and a result this attempt proposes
+/// comes after its run.
+priv fn run(mut cx: Context, move phase: Phase, name: str) -> (Phase, RunHandle) needs { Wire } fails { Error } {
+    let completion: u32 = cx.journal.new_completion_id()
+    let command = restate.pb.RunCommandMessage { name: name.clone(), result_completion_id: completion }
+    let (next, handle) = issue_completable(mut cx, move phase, command, completion, PayloadOptions {})?
+    let id: NotificationId = .Completion(completion)
+    match move next {
+        .Replaying(replay) => {
+            let replayed: bool = replay.results.is_known(id)
+            if !replayed { replay.runs.add(handle, cx.journal.last_command()) }
+            (.Replaying(replay), RunHandle { replayed, handle })
+        },
+        .Processing(live) => {
+            let replayed: bool = live.results.is_known(id)
+            if !replayed { live.runs.add(handle, cx.journal.last_command()) }
+            (.Processing(live), RunHandle { replayed, handle })
+        },
+        other => fail refuse(cx, other, .Run),
+    }
+}
+
+/// Proposes the result of a run to the runtime, or fails the attempt for the runtime to retry it.
+/// Out of processing there is no run to end, and nothing happens.
+priv fn propose(cx: Context, move phase: Phase, handle: NotificationHandle, move result: RunExitResult, policy: RetryPolicy) -> (Phase, ()) needs { Wire } fails { Error } {
+    match move phase {
+        .Processing(live) => {
+            let command = live.runs.finish(handle) catch { fault => fail Error.from_fault(fault) }
+            let .Some(.Completion(completion)) = live.results.id_of(handle) else {
+                fail Error.from_fault(.UnknownRun(handle.raw))
+            }
+            let value: NonEmptyValue = match move result {
+                .Success(bytes) => .Success(bytes),
+                .TerminalFailure(failure) => .Failure(failure),
+                .RetryableFailure { attempt_duration, error } => .Failure(
+                    exhausted(cx, live.on_first_entry, command, attempt_duration, error, policy)?
+                ),
+            }
+            let message = restate.pb.ProposeRunCompletionMessage {
+                result_completion_id: completion,
+                result: match value {
+                    .Success(bytes) => .Some(.Value(bytes.clone())),
+                    .Failure(failure) => .Some(.Failure(failure_to_pb(failure))),
+                },
+            }
+            if cx.version >= .V7 {
+                // The runtime sends back an ack only: the result is kept here until then.
+                live.results.hold_until_acked(completion, match move value {
+                    .Success(bytes) => .Success(bytes),
+                    .Failure(failure) => .Failure(failure),
+                })
+                Wire.send(frame_requesting_ack(message).view_of())
+            } else {
+                Wire.send(frame(message).view_of())
+            }
+            (.Processing(live), ())
+        },
+        other => (other, ()),
+    }
+}
+
+/// The terminal failure a run ends with once its policy gives up. Fails when it doesn't, with the
+/// error that has the runtime try again.
+priv fn exhausted(cx: Context, on_first_entry: bool, command: CommandMetadata, attempt_duration: Duration, move error: Error, policy: RetryPolicy) -> TerminalFailure fails { Error } {
+    let info: EntryRetryInfo = if on_first_entry && cx.start is .Some(start) { start.retry_info() } else { EntryRetryInfo {} }
+    let so_far = EntryRetryInfo {
+        retry_count: info.retry_count.saturating_add(1),
+        retry_loop_duration: info.retry_loop_duration.saturating_add(attempt_duration),
+    }
+    match policy.next_retry(so_far) {
+        .Retry(delay) => {
+            let retried: Error = error
+            retried.next_retry_delay = delay
+            retried.related_command = .Some(command.clone())
+            fail retried
+        },
+        .Pause => {
+            let paused: Error = error
+            paused.behavior = .Pause
+            paused.related_command = .Some(command.clone())
+            fail paused
+        },
+        .FailAsTerminal => TerminalFailure { code: error.code, message: error.message.clone(), metadata: error.metadata.clone() },
+    }
+}
