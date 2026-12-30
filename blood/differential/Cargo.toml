@@ -1,0 +1,13 @@
+[package]
+name = "differential"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+restate-sdk-shared-core = { path = "../..", features = ["_protocol"] }
+bytes = "1"
+prost = "0.14"
+
+# Not part of the crate next door.
+[workspace]
