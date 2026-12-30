@@ -1,0 +1,9 @@
+Package {
+    name: "restate"
+    version: "9.0.0"
+    toolchain: "0.0.20"
+    caps: []
+    deps: [
+        Dep { name: "proto", source: .Blood, caps: [] }
+    ]
+}
